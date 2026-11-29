@@ -1,7 +1,7 @@
 import { safeMyWaschenQuery } from "../../../db/pool.js";
 
 const SORT_COLUMNS = ["id", "code", "name", "tier", "top_up_amount", "validity_days", "created_at"];
-const TIERS = ["Gold", "Platinum", "Diamond"];
+const TIERS = ["KOL", "Gold", "Platinum", "Diamond"];
 
 /** Outlet paket: kosong = paket umum (NULL); isi = paket khusus outlet (tanpa bonus saldo). */
 async function parseOutletId(v) {

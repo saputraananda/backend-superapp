@@ -2,7 +2,7 @@ import { safeMyWaschenQuery, myWaschenPool } from "../../../db/pool.js";
 
 const SORT_COLUMNS = ["id", "code", "name", "discount_type", "sort_order", "created_at"];
 const DISCOUNT_TYPES = ["none", "percentage", "nominal"];
-const MEMBER_TIERS = ["Gold", "Platinum", "Diamond"];
+const MEMBER_TIERS = ["KOL", "Gold", "Platinum", "Diamond"];
 
 // Batas maksimal potongan (Rp): kosong/0/negatif = tanpa batas (NULL).
 const maxDiscountOf = (v) => {
