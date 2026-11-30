@@ -1,6 +1,7 @@
 import { safeMyWaschenQuery, safeQuery, myWaschenPool } from "../../../db/pool.js";
 import { buildProduksiPhotoUrl } from "../HRIS/hrisAssetHelpers.js";
 import { attachQueueNo } from "../utils/queueNo.js";
+import { getMemberNotaInfo } from "../utils/memberNota.js";
 import { loadItemPhotos } from "../utils/itemPhotos.js";
 import { fetchSmartlinkWorkLog, groupSmartlinkWork, isSmartlinkTransaction, smartlinkEmployeeIds } from "../utils/smartlinkWorkLog.js";
 import { posFileUrl, uploadDeleteRequestAttachment, uploadRefundApprovalProof } from "../utils/waschenPosUpload.js";
@@ -105,6 +106,9 @@ function mapTransactionRow(row) {
     subtotal: num(row.subtotal),
     speedSurcharge: num(row.speed_surcharge),
     promoName: row.discount_notes || null,
+    // Phase 20: bagian discount_amount dari promo member otomatis (nama = bagian terakhir discount_notes)
+    memberPromoId: row.member_promo_id != null ? Number(row.member_promo_id) : null,
+    memberDiscountAmount: num(row.member_discount_amount),
     speedId: row.speed_id != null ? Number(row.speed_id) : null,
     // speed_id 2 = Express (mst_service_speed); speed_surcharge lama sering tersimpan 0
     isExpress:
@@ -137,6 +141,7 @@ function mapTransactionRow(row) {
     deleteRequestedAt: row.delete_requested_at,
     deleteReason: row.delete_reason,
     deleteAttachmentUrl: posFileUrl(row.delete_attachment_url),
+    deleteRequestedByName: row.delete_requested_by_name || null,
     refundPendingCount: num(row.refund_pending_count),
     itemCount: num(row.item_count),
   };
@@ -267,8 +272,10 @@ export const getTransactions = async (req, res) => {
     const where = [];
     const params = [];
 
-    if (listType === "delete") {
-      where.push("t.is_delete_requested = 1");
+    const isDeleteList = listType === "delete";
+    if (isDeleteList) {
+      // Pengajuan aktif/disetujui + riwayat yang ditolak (ditolak → is_delete_requested kembali 0, status 2)
+      where.push("(t.is_delete_requested = 1 OR t.delete_approval_status = 2)");
     } else if (!includeDeleted) {
       where.push("t.is_delete_requested = 0");
     }
@@ -292,16 +299,18 @@ export const getTransactions = async (req, res) => {
         params.push(paymentStatus);
       }
     }
+    // Daftar pengajuan hapus difilter menurut waktu pengajuan, bukan tanggal nota
+    const dateCol = isDeleteList ? "t.delete_requested_at" : "t.order_date";
     if (date) {
-      where.push("DATE(t.order_date) = ?");
-      params.push(date);
+      where.push(`${dateCol} >= ? AND ${dateCol} <= ?`);
+      params.push(`${date} 00:00:00`, `${date} 23:59:59`);
     } else {
       if (dateFrom) {
-        where.push("t.order_date >= ?");
+        where.push(`${dateCol} >= ?`);
         params.push(`${dateFrom} 00:00:00`);
       }
       if (dateTo) {
-        where.push("t.order_date <= ?");
+        where.push(`${dateCol} <= ?`);
         params.push(`${dateTo} 23:59:59`);
       }
     }
@@ -331,37 +340,64 @@ export const getTransactions = async (req, res) => {
     let total = null;
     let tabCounts = null;
     if (paged) {
-      const [[countRow]] = await safeMyWaschenQuery(
-        `SELECT COUNT(*) AS total FROM tr_transaction t LEFT JOIN mst_customer c ON c.id = t.customer_id ${whereSql}`,
-        params
-      );
-      total = num(countRow?.total);
+      // Kolom customer hanya dibutuhkan WHERE saat mencari; tanpa join hitungan ~4x lebih cepat.
+      const countFrom = `FROM tr_transaction t${search ? " LEFT JOIN mst_customer c ON c.id = t.customer_id" : ""}`;
       const bandSums = Object.entries(WORK_TAB_COUNT_KEYS)
         .map(([key, sql]) => `SUM(CASE WHEN ${sql} THEN 1 ELSE 0 END) AS \`${key}\``)
         .join(", ");
+      // Satu query hitung: badge per tab + total (total = tab terpilih, atau Semua)
       const [[countsRow]] = await safeMyWaschenQuery(
-        `SELECT COUNT(*) AS \`Semua\`, ${bandSums} FROM tr_transaction t LEFT JOIN mst_customer c ON c.id = t.customer_id ${baseWhereSql}`,
+        `SELECT COUNT(*) AS \`Semua\`, ${bandSums} ${countFrom} ${baseWhereSql}`,
         baseParams
       );
       tabCounts = Object.fromEntries(Object.entries(countsRow || {}).map(([k, v]) => [k, num(v)]));
+      const bandKey = bandSql
+        ? Object.keys(WORK_TAB_COUNT_KEYS).find((k) => WORK_TAB_COUNT_KEYS[k] === bandSql)
+        : "Semua";
+      total = num(tabCounts[bandKey]);
+      // Ambil 50 id dulu (pakai indeks order_date), baru gabung kolom lengkap + subquery hanya untuk
+      // baris halaman ini. Tanpa ini MySQL menghitung subquery seluruh nota (semua periode ±4 detik).
       [rows] = await safeMyWaschenQuery(
-        `${TXN_SELECT} ${whereSql} ORDER BY t.order_date DESC, t.id DESC LIMIT ? OFFSET ?`,
+        `${TXN_SELECT}
+         JOIN (
+           SELECT t.id ${countFrom} ${whereSql}
+           ORDER BY t.order_date DESC, t.id DESC LIMIT ? OFFSET ?
+         ) pg ON pg.id = t.id
+         ORDER BY t.order_date DESC, t.id DESC`,
         [...params, pageSize, (page - 1) * pageSize]
       );
     } else {
       [rows] = await safeMyWaschenQuery(
-        `${TXN_SELECT} ${whereSql} ORDER BY t.order_date DESC, t.id DESC LIMIT 500`,
+        `${TXN_SELECT} ${whereSql} ORDER BY ${isDeleteList ? "t.delete_requested_at DESC," : ""} t.order_date DESC, t.id DESC LIMIT 500`,
         params
       );
     }
 
     await attachQueueNo(safeMyWaschenQuery, rows);
 
-    // cashier / settler names from main DB (best-effort)
+    // Pengaju hapus nota: kolom delete_requested_by_employee_id; data lama (sebelum kolom ada)
+    // memakai pengaju refund otomatis "Hapus Nota" bila nota itu sudah dibayar.
+    if (isDeleteList && rows.length) {
+      const missing = rows.filter((r) => !r.delete_requested_by_employee_id).map((r) => r.id);
+      if (missing.length) {
+        const [rf] = await safeMyWaschenQuery(
+          `SELECT transaction_id, requested_by_employee_id FROM tr_transaction_refund
+           WHERE source = 'Hapus Nota' AND requested_by_employee_id IS NOT NULL AND transaction_id IN (${missing.map(() => "?").join(",")})
+           ORDER BY id ASC`,
+          missing
+        );
+        const byTxn = new Map(rf.map((r) => [r.transaction_id, r.requested_by_employee_id]));
+        rows.forEach((r) => {
+          if (!r.delete_requested_by_employee_id && byTxn.has(r.id)) r.delete_requested_by_employee_id = byTxn.get(r.id);
+        });
+      }
+    }
+
+    // cashier / settler / pengaju hapus names from main DB (best-effort)
     const cashierIds = [
       ...new Set(
         rows
-          .flatMap((r) => [r.cashier_employee_id, r.settled_by_employee_id])
+          .flatMap((r) => [r.cashier_employee_id, r.settled_by_employee_id, r.delete_requested_by_employee_id])
           .filter(Boolean)
       ),
     ];
@@ -379,6 +415,7 @@ export const getTransactions = async (req, res) => {
         ...r,
         cashier_name: cashierMap[r.cashier_employee_id] || null,
         settled_by_name: cashierMap[r.settled_by_employee_id] || null,
+        delete_requested_by_name: cashierMap[r.delete_requested_by_employee_id] || null,
       })
     );
 
@@ -390,6 +427,17 @@ export const getTransactions = async (req, res) => {
   } catch (err) {
     console.error("getTransactions error:", err);
     res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/** GET /waschen/transactions/:id/member-info — blok member di cetak nota (null = bukan member) */
+export const getTransactionMemberInfo = async (req, res) => {
+  try {
+    const data = await getMemberNotaInfo((sql, params) => safeMyWaschenQuery(sql, params), req.params.id);
+    res.json({ success: true, data });
+  } catch (err) {
+    console.error("getTransactionMemberInfo error:", err);
+    res.status(500).json({ success: false, message: "Gagal mengambil info member nota" });
   }
 };
 
@@ -515,6 +563,31 @@ export const getTransactionById = async (req, res) => {
       }
     }
 
+    // Ceklis jenis pakaian kiloan oleh Tim Setrika / Tim Packing (per aksi QC)
+    const kgCheckMap = {};
+    if (progressIds.length) {
+      try {
+        const [checkRows] = await safeMyWaschenQuery(
+          `SELECT progress_id, item_name, expected_qty, actual_qty, is_match
+           FROM tr_item_kg_check
+           WHERE progress_id IN (${progressIds.map(() => "?").join(",")})
+           ORDER BY id ASC`,
+          progressIds,
+        );
+        for (const c of checkRows) {
+          (kgCheckMap[c.progress_id] ||= []).push({
+            item_name: c.item_name,
+            expected_qty: Number(c.expected_qty),
+            actual_qty: Number(c.actual_qty),
+            is_match: Number(c.is_match) === 1,
+          });
+        }
+      } catch (err) {
+        // Tabel belum dimigrasi (migrate_qc_kg_check.sql) → detail tetap tampil tanpa ceklis
+        if (err?.code !== "ER_NO_SUCH_TABLE") throw err;
+      }
+    }
+
     const progressByDetail = {};
     for (const p of progressRows) {
       const detailId = p.transaction_detail_id;
@@ -534,6 +607,7 @@ export const getTransactionById = async (req, res) => {
         hold_resolved_by_name: p.hold_resolved_by ? empMap[p.hold_resolved_by] || null : null,
         hold_resolution_note: p.hold_resolution_note,
         photos: photoMap[p.id] || [],
+        kg_checks: kgCheckMap[p.id] || [],
       });
     }
 
@@ -723,6 +797,14 @@ export const requestDeleteTransaction = async (req, res) => {
        WHERE id = ?`,
       [reason, attachmentPath, rows[0].id]
     );
+    // Pengaju = karyawan login SuperApp (kolom baru; abaikan bila belum dimigrasi)
+    const requesterId = Number(req.session?.employeeId) || null;
+    if (requesterId) {
+      await safeMyWaschenQuery(
+        "UPDATE tr_transaction SET delete_requested_by_employee_id = ? WHERE id = ?",
+        [requesterId, rows[0].id]
+      ).catch((err) => { if (err?.code !== "ER_BAD_FIELD_ERROR") throw err; });
+    }
 
     res.json({
       success: true,
@@ -735,42 +817,69 @@ export const requestDeleteTransaction = async (req, res) => {
   }
 };
 
-/** PATCH /waschen/transactions/:id/approve-delete — approve by mst_employee */
+/**
+ * Jejak keputusan pengajuan hapus ditempel ke delete_reason (tidak ada kolom khusus):
+ *   [APPROVED|REJECTED by <NIK> — <nama> @ <ISO>] Catatan: <catatan opsional>
+ * Format tag lama "[APPROVED by …]" tetap sama agar parser POS/SuperApp lama tetap jalan.
+ */
+function deleteDecisionTag(kind, employee, notes) {
+  const clean = String(notes || "").replace(/\s+/g, " ").trim().slice(0, 300);
+  return `[${kind} by ${employee.employee_code} — ${employee.full_name} @ ${new Date().toISOString()}]${clean ? ` Catatan: ${clean}` : ""}`;
+}
+
+async function loadDeleteRequestForDecision(conn, id) {
+  const [rows] = await conn.query(
+    "SELECT * FROM tr_transaction WHERE id = ? OR order_no = ? LIMIT 1 FOR UPDATE",
+    [id, id]
+  );
+  if (!rows.length) {
+    const err = new Error("Nota tidak ditemukan");
+    err.status = 404;
+    throw err;
+  }
+  const order = rows[0];
+  if (!order.is_delete_requested) {
+    const err = new Error(
+      Number(order.delete_approval_status) === 2 ? "Pengajuan hapus sudah ditolak" : "Nota tidak dalam pengajuan hapus"
+    );
+    err.status = 400;
+    throw err;
+  }
+  if (Number(order.delete_approval_status) === 1) {
+    const err = new Error("Pengajuan hapus sudah disetujui");
+    err.status = 400;
+    throw err;
+  }
+  return order;
+}
+
+/** PATCH /waschen/transactions/:id/approve-delete { notes? } — approve by karyawan login */
 export const approveDeleteTransaction = async (req, res) => {
+  let conn;
   try {
     const { id } = req.params;
     const employee = await sessionEmployee(req);
+    const notes = String(req.body?.notes || "").trim();
 
-    const [rows] = await safeMyWaschenQuery(
-      "SELECT * FROM tr_transaction WHERE id = ? OR order_no = ? LIMIT 1",
-      [id, id]
-    );
-    if (!rows.length) {
-      return res.status(404).json({ success: false, message: "Nota tidak ditemukan" });
-    }
-    const order = rows[0];
-    if (!order.is_delete_requested) {
-      return res.status(400).json({ success: false, message: "Nota tidak dalam pengajuan hapus" });
-    }
-    if (Number(order.delete_approval_status) === 1) {
-      return res.status(400).json({ success: false, message: "Pengajuan hapus sudah disetujui" });
-    }
+    conn = await myWaschenPool.getConnection();
+    await conn.beginTransaction();
+    const order = await loadDeleteRequestForDecision(conn, id);
 
-    const note = `[APPROVED by ${employee.employee_code} — ${employee.full_name} @ ${new Date().toISOString()}]`;
-    await safeMyWaschenQuery(
+    await conn.query(
       `UPDATE tr_transaction SET
          delete_approval_status = 1,
          delete_reason = CONCAT(COALESCE(delete_reason, ''), '\n', ?),
          updated_at = NOW()
        WHERE id = ?`,
-      [note, order.id]
+      [deleteDecisionTag("APPROVED", employee, notes), order.id]
     );
 
-    await safeMyWaschenQuery(
+    await conn.query(
       `INSERT INTO tr_transaction_status_log (transaction_id, status, employee_id, notes)
        VALUES (?, 'Dibatalkan', ?, ?)`,
-      [order.id, employee.employee_id, `Approve hapus nota oleh ${employee.full_name}`]
+      [order.id, employee.employee_id, `Approve hapus nota oleh ${employee.full_name}${notes ? ` — ${notes.slice(0, 200)}` : ""}`]
     );
+    await conn.commit();
 
     res.json({
       success: true,
@@ -786,8 +895,62 @@ export const approveDeleteTransaction = async (req, res) => {
       },
     });
   } catch (err) {
+    if (conn) await conn.rollback().catch(() => {});
     console.error("approveDeleteTransaction error:", err);
     res.status(err.status || 500).json({ success: false, message: err.message });
+  } finally {
+    if (conn) conn.release();
+  }
+};
+
+/**
+ * PATCH /waschen/transactions/:id/reject-delete { notes? }
+ * Tolak pengajuan hapus: nota kembali aktif (is_delete_requested = 0 → ikut revenue lagi),
+ * delete_approval_status = 2 sebagai jejak "Ditolak" (kasir boleh mengajukan ulang).
+ * Refund otomatis "Hapus Nota" yang masih Pending ikut ditolak.
+ */
+export const rejectDeleteTransaction = async (req, res) => {
+  let conn;
+  try {
+    const { id } = req.params;
+    const employee = await sessionEmployee(req);
+    const notes = String(req.body?.notes || "").trim();
+
+    conn = await myWaschenPool.getConnection();
+    await conn.beginTransaction();
+    const order = await loadDeleteRequestForDecision(conn, id);
+
+    await conn.query(
+      `UPDATE tr_transaction SET
+         is_delete_requested = 0,
+         delete_approval_status = 2,
+         delete_reason = CONCAT(COALESCE(delete_reason, ''), '\n', ?),
+         updated_at = NOW()
+       WHERE id = ?`,
+      [deleteDecisionTag("REJECTED", employee, notes), order.id]
+    );
+    const [refundRes] = await conn.query(
+      `UPDATE tr_transaction_refund SET
+         status = 'Rejected',
+         reviewed_by_employee_id = ?,
+         reviewed_at = NOW(),
+         decline_notes = ?
+       WHERE transaction_id = ? AND source = 'Hapus Nota' AND status = 'Pending'`,
+      [employee.employee_id, `Pengajuan hapus nota ditolak${notes ? ` — ${notes}` : ""}`.slice(0, 500), order.id]
+    );
+    await conn.commit();
+
+    res.json({
+      success: true,
+      message: `Pengajuan hapus nota ${order.order_no} ditolak — nota kembali aktif`,
+      data: { transactionId: order.id, orderNo: order.order_no, refundsRejected: refundRes.affectedRows || 0 },
+    });
+  } catch (err) {
+    if (conn) await conn.rollback().catch(() => {});
+    console.error("rejectDeleteTransaction error:", err);
+    res.status(err.status || 500).json({ success: false, message: err.message });
+  } finally {
+    if (conn) conn.release();
   }
 };
 
@@ -1357,6 +1520,10 @@ export const getTransactionSummary = async (_req, res) => {
       safeMyWaschenQuery("SELECT COUNT(*) AS c FROM tr_transaction_refund WHERE status = 'Pending'"),
       safeMyWaschenQuery("SELECT COUNT(*) AS c FROM tr_transaction_refund WHERE status <> 'Pending'"),
     ]);
+    // Request Hapus Pelunasan menunggu (tabel bisa belum ada bila migrasi belum dijalankan)
+    const voidPending = await safeMyWaschenQuery("SELECT COUNT(*) AS c FROM tr_payment_void_request WHERE status = 'Pending'")
+      .then(([r]) => num(r[0]?.c))
+      .catch(() => 0);
 
     res.json({
       success: true,
@@ -1368,6 +1535,7 @@ export const getTransactionSummary = async (_req, res) => {
         refundPending: num(refPending[0]?.c),
         refundReviewed: num(refReviewed[0]?.c),
         refundTotal: num(refPending[0]?.c) + num(refReviewed[0]?.c),
+        voidPending,
       },
     });
   } catch (err) {

@@ -1,4 +1,6 @@
 import { safeMyWaschenQuery, safeQuery } from "../../../db/pool.js";
+import { notifyPosPettyCashUpdated } from "../utils/notifyPosPettyCash.js";
+import { posFileUrl } from "../utils/waschenPosUpload.js";
 
 function num(v, fallback = 0) {
   const n = Number(v);
@@ -50,7 +52,8 @@ function mapPettyCashRow(row, empMap = {}) {
     balanceBefore: num(row.balance_before),
     balanceAfter: num(row.balance_after),
     description: row.description,
-    receiptPhotoUrl: row.receipt_photo_url,
+    // Foto bukti disimpan di server POS (/uploads/evidence-petty-cash/...) → URL absolut POS
+    receiptPhotoUrl: posFileUrl(row.receipt_photo_url),
     status: row.status || "Pengajuan",
     approvedByEmployeeId: row.approved_by_employee_id,
     approvedByName: row.approved_by_employee_id ? empMap[row.approved_by_employee_id] || null : null,
@@ -119,14 +122,23 @@ async function getOutletPettyBalance(outletId) {
   );
   const hasOpenShift = shiftRows.length > 0;
   const initialPettyCash = hasOpenShift ? num(shiftRows[0].initial_petty_cash) : 0;
+  // Hanya mutasi shift yang sedang buka (modal awal sudah membawa sisa shift sebelumnya). Sama dengan POS.
+  const shiftScope = hasOpenShift ? "shift_id = ?" : "shift_id IS NULL";
+  const shiftParams = hasOpenShift ? [shiftRows[0].id] : [];
 
+  // Uang tunai di laci: Masuk dihitung setelah disetujui; Keluar dihitung sejak Pengajuan
+  // (uang sudah keluar dari laci). Ditolak tidak dihitung → saldo otomatis kembali. Sama dengan POS.
   const [moves] = await safeMyWaschenQuery(
     `SELECT
-       COALESCE(SUM(CASE WHEN type = 'Masuk' THEN amount ELSE 0 END), 0) AS masuk,
-       COALESCE(SUM(CASE WHEN type = 'Keluar' THEN amount ELSE 0 END), 0) AS keluar
+       COALESCE(SUM(CASE WHEN type = 'Masuk' AND status = 'Disetujui' THEN amount ELSE 0 END), 0) AS masuk,
+       COALESCE(SUM(CASE WHEN type = 'Keluar' AND status IN ('Disetujui', 'Pengajuan') THEN amount ELSE 0 END), 0) AS keluar
      FROM tr_petty_cash
-     WHERE outlet_id = ? AND status = 'Disetujui' AND COALESCE(is_petty_cash, 1) = 1`,
-    [outletId]
+     WHERE outlet_id = ? AND status IN ('Disetujui', 'Pengajuan')
+       -- Kas Masuk selalu menambah kas laci (Petty / Central Cash = asal uang);
+       -- Kas Keluar Central Cash tidak memakai kas laci. Sama dengan POS.
+       AND (type = 'Masuk' OR COALESCE(is_petty_cash, 1) = 1)
+       AND ${shiftScope}`,
+    [outletId, ...shiftParams]
   );
 
   const masuk = num(moves[0]?.masuk);
@@ -175,7 +187,7 @@ export const getPettyCashSummary = async (req, res) => {
     const [cutoffRows] = await safeMyWaschenQuery(
       `SELECT
          COALESCE(SUM(CASE WHEN type = 'Keluar' AND COALESCE(is_petty_cash, 1) = 1 THEN amount ELSE 0 END), 0) AS cutoff_out,
-         COALESCE(SUM(CASE WHEN type = 'Masuk' AND COALESCE(is_petty_cash, 1) = 1 THEN amount ELSE 0 END), 0) AS cutoff_in,
+         COALESCE(SUM(CASE WHEN type = 'Masuk' THEN amount ELSE 0 END), 0) AS cutoff_in,
          COALESCE(SUM(CASE WHEN type = 'Keluar' AND COALESCE(is_petty_cash, 1) = 0 THEN amount ELSE 0 END), 0) AS cutoff_central_out
        FROM tr_petty_cash
        WHERE ${cutoffWhere.join(" AND ")}`,
@@ -224,7 +236,10 @@ export const getPettyCashList = async (req, res) => {
     const search = String(req.query.search || "").trim();
     const dateFrom = String(req.query.dateFrom || "").slice(0, 10);
     const dateTo = String(req.query.dateTo || "").slice(0, 10);
-    const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 100));
+    // all=1 → untuk download Excel sesuai filter (tanpa batas tampilan 200 baris)
+    const limit = req.query.all === "1"
+      ? 10000
+      : Math.min(200, Math.max(1, Number(req.query.limit) || 100));
 
     const where = [];
     const params = [];
@@ -287,7 +302,12 @@ export const getPettyCashById = async (req, res) => {
   }
 };
 
-/** PUT /waschen/petty-cash/:id — admin koreksi isi pengajuan (hanya status Pengajuan) */
+/**
+ * PUT /waschen/petty-cash/:id — admin koreksi isi pengajuan.
+ * Boleh untuk semua status (Pengajuan / Disetujui / Ditolak); status tidak berubah.
+ * Saldo petty cash dihitung ulang dari baris Disetujui, jadi koreksi baris Disetujui langsung
+ * mengubah saldo outlet. Closing shift yang sudah tersimpan tidak ikut berubah.
+ */
 export const updatePettyCash = async (req, res) => {
   try {
     const { id } = req.params;
@@ -296,12 +316,6 @@ export const updatePettyCash = async (req, res) => {
       return res.status(404).json({ success: false, message: "Pengajuan petty cash tidak ditemukan" });
     }
     const row = rows[0];
-    if (row.status !== "Pengajuan") {
-      return res.status(400).json({
-        success: false,
-        message: `Status sudah ${row.status} — hanya pengajuan yang masih menunggu yang bisa diedit`,
-      });
-    }
 
     const type = String(req.body?.type || row.type).trim();
     const category = String(req.body?.category || row.category).trim();
@@ -347,6 +361,8 @@ export const updatePettyCash = async (req, res) => {
       [outletId, type, category, isPettyCash, amount, description, id]
     );
 
+    notifyPosPettyCashUpdated({ id, outletId });
+    if (Number(row.outlet_id) !== Number(outletId)) notifyPosPettyCashUpdated({ outletId: row.outlet_id });
     res.json({ success: true, message: "Pengajuan petty cash diperbarui" });
   } catch (err) {
     console.error("updatePettyCash error:", err);
@@ -382,6 +398,7 @@ export const approvePettyCash = async (req, res) => {
       [employeeId, id]
     );
 
+    notifyPosPettyCashUpdated({ id, outletId: row.outlet_id });
     res.json({ success: true, message: "Pengajuan petty cash disetujui" });
   } catch (err) {
     console.error("approvePettyCash error:", err);
@@ -422,6 +439,7 @@ export const rejectPettyCash = async (req, res) => {
       [employeeId, rejectedReason, id]
     );
 
+    notifyPosPettyCashUpdated({ id, outletId: row.outlet_id });
     res.json({ success: true, message: "Pengajuan petty cash ditolak" });
   } catch (err) {
     console.error("rejectPettyCash error:", err);
@@ -445,6 +463,7 @@ export const deletePettyCash = async (req, res) => {
     }
 
     await safeMyWaschenQuery("DELETE FROM tr_petty_cash WHERE id = ?", [id]);
+    notifyPosPettyCashUpdated({ outletId: rows[0].outlet_id });
     res.json({ success: true, message: "Pengajuan petty cash dihapus" });
   } catch (err) {
     console.error("deletePettyCash error:", err);

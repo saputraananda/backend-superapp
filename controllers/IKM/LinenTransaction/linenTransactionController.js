@@ -1,4 +1,5 @@
 import fs from "fs";
+import { commercialLinenIds, syncKomersilChild, deleteKomersilChild } from "./komersilSync.js";
 import path from "path";
 import { safeIKMQuery, safeQuery } from "../../../db/pool.js";
 
@@ -92,6 +93,18 @@ export const getLinenTransactions = async (req, res) => {
 
     const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
 
+    // Kurang / lebih kirim disamakan dengan LMS (Kurang Kirim Linen): dihitung per baris,
+    // hanya linen reguler (komersil punya halaman sendiri), dan hanya formulir SELESAI.
+    // Formulir yang belum selesai → NULL (tampil "—").
+    const kurangLebihSql = `
+             CASE WHEN tr.status = 'SELESAI' THEN COALESCE(SUM(CASE WHEN d.is_commercial = 0 AND d.qty_kotor > COALESCE(d.qty_bersih, 0)
+               THEN d.qty_kotor - COALESCE(d.qty_bersih, 0) ELSE 0 END), 0) END AS kurang_kirim,
+             CASE WHEN tr.status = 'SELESAI' THEN COALESCE(SUM(CASE WHEN d.is_commercial = 0 AND COALESCE(d.qty_bersih, 0) > d.qty_kotor
+               THEN COALESCE(d.qty_bersih, 0) - d.qty_kotor ELSE 0 END), 0) END AS lebih_kirim`;
+    const kurangOnlySql = kurang_kirim_only === 'true' || kurang_kirim_only === true
+      ? 'HAVING kurang_kirim > 0 OR lebih_kirim > 0'
+      : '';
+
     // Count SQL
     let countParams = [];
     if (room_id) {
@@ -101,16 +114,14 @@ export const getLinenTransactions = async (req, res) => {
 
     const countSql = `
       SELECT COUNT(*) AS total FROM (
-        SELECT tr.id,
-               COALESCE(SUM(d.qty_kotor), 0) AS total_kotor,
-               COALESCE(SUM(d.qty_bersih), 0) AS total_bersih
+        SELECT tr.id,${kurangLebihSql}
         FROM tr_linen_transaction tr
         LEFT JOIN mst_hospital h ON h.id = tr.hospital_id
         LEFT JOIN tr_linen_transaction_detail d ON d.transaction_id = tr.id
         ${room_id ? 'INNER JOIN mst_hospital_linen_rooms hlr ON hlr.hospital_linen_id = d.hospital_linen_id AND hlr.room_id = ?' : ''}
         ${whereSql}
         GROUP BY tr.id
-        ${kurang_kirim_only === 'true' || kurang_kirim_only === true ? 'HAVING total_kotor != total_bersih' : ''}
+        ${kurangOnlySql}
       ) temp
     `;
 
@@ -128,15 +139,14 @@ export const getLinenTransactions = async (req, res) => {
              tr.total_kg_valet, tr.is_express, tr.total_kg_admin,
              h.hospital_name, h.billing_by_kg, h.allow_express, h.kg_agreement,
              COALESCE(SUM(d.qty_kotor), 0) AS total_kotor,
-             COALESCE(SUM(d.qty_bersih), 0) AS total_bersih,
-             (COALESCE(SUM(d.qty_kotor), 0) - COALESCE(SUM(d.qty_bersih), 0)) AS kurang_kirim
+             COALESCE(SUM(d.qty_bersih), 0) AS total_bersih,${kurangLebihSql}
       FROM tr_linen_transaction tr
       LEFT JOIN mst_hospital h ON h.id = tr.hospital_id
       LEFT JOIN tr_linen_transaction_detail d ON d.transaction_id = tr.id
       ${room_id ? 'INNER JOIN mst_hospital_linen_rooms hlr ON hlr.hospital_linen_id = d.hospital_linen_id AND hlr.room_id = ?' : ''}
       ${whereSql}
       GROUP BY tr.id
-      ${kurang_kirim_only === 'true' || kurang_kirim_only === true ? 'HAVING total_kotor != total_bersih' : ''}
+      ${kurangOnlySql}
       ORDER BY tr.pickup_date DESC, tr.id DESC
       LIMIT ? OFFSET ?
     `;
@@ -210,6 +220,9 @@ export const getLinenTransactionById = async (req, res) => {
 
     const header = headers[0];
     header.kg_total = computeKgTotal(header);
+    const [[komersil]] = await safeIKMQuery(
+      "SELECT id, form_number FROM tr_komersil_linen_transaction WHERE parent_transaction_id = ?", [id]);
+    header.komersil = komersil || null;
     const employeeIds = [header.user_pickup, header.user_delivery].filter(Boolean);
     if (employeeIds.length) {
       const ph = employeeIds.map(() => "?").join(",");
@@ -228,6 +241,7 @@ export const getLinenTransactionById = async (req, res) => {
     // Fetch Details
     let detailSql = `
       SELECT d.id, d.transaction_id, d.hospital_linen_id, d.room_id, d.qty_kotor, d.qty_bersih, d.notes,
+             d.is_commercial, hl.washing_price_type,
              hl.hospital_linen_name, hl.ownership_type,
              l.linen_name AS master_linen_name, sz.size_name, cl.color_name, mt.material_name,
              rr.room_name, COALESCE(rr.is_gudang_linen, 0) AS is_gudang_linen
@@ -527,6 +541,7 @@ export const getHospitalLinens = async (req, res) => {
     }
     const [rows] = await safeIKMQuery(
       `SELECT hl.id AS hospital_linen_id, hl.hospital_linen_name, hl.ownership_type,
+              COALESCE(hl.is_commercial, 0) AS is_commercial,
               l.linen_name AS master_linen_name, sz.size_name, cl.color_name, mt.material_name,
               GROUP_CONCAT(hlr.room_id) AS room_ids
        FROM mst_hospital_linen hl
@@ -535,8 +550,8 @@ export const getHospitalLinens = async (req, res) => {
        LEFT JOIN mst_color cl ON l.color_id = cl.id
        LEFT JOIN mst_material mt ON l.material_id = mt.id
        LEFT JOIN mst_hospital_linen_rooms hlr ON hlr.hospital_linen_id = hl.id
-       WHERE hl.hospital_id = ? AND hl.is_active = 1 AND COALESCE(hl.is_commercial, 0) = 0
-       GROUP BY hl.id, hl.hospital_linen_name, hl.ownership_type, l.linen_name, sz.size_name, cl.color_name, mt.material_name
+       WHERE hl.hospital_id = ? AND hl.is_active = 1
+       GROUP BY hl.id, hl.hospital_linen_name, hl.ownership_type, hl.is_commercial, l.linen_name, sz.size_name, cl.color_name, mt.material_name
        ORDER BY hl.hospital_linen_name ASC, l.linen_name ASC`,
       [hospitalId]
     );
@@ -631,27 +646,31 @@ export const createLinenTransaction = async (req, res) => {
 
     // Insert Details
     if (details && Array.isArray(details) && details.length > 0) {
+      // Linen komersil (is_commercial) ditandai; disalin ke formulir komersil anak
+      const commercialIds = await commercialLinenIds(details.map(d => d.hospital_linen_id));
       const detailValues = [];
       const queryParams = [];
       details.forEach(d => {
-        detailValues.push("(?, ?, ?, ?, ?, ?)");
+        detailValues.push("(?, ?, ?, ?, ?, ?, ?)");
         queryParams.push(
           transactionId,
           Number(d.hospital_linen_id),
           d.room_id ? Number(d.room_id) : null,
           Number(d.qty_kotor || 0),
           d.qty_bersih !== undefined && d.qty_bersih !== null ? Number(d.qty_bersih) : null,
-          d.notes || null
+          d.notes || null,
+          commercialIds.has(Number(d.hospital_linen_id)) ? 1 : 0
         );
       });
 
       await safeIKMQuery(
         `INSERT INTO tr_linen_transaction_detail 
-         (transaction_id, hospital_linen_id, room_id, qty_kotor, qty_bersih, notes) 
+         (transaction_id, hospital_linen_id, room_id, qty_kotor, qty_bersih, notes, is_commercial) 
          VALUES ${detailValues.join(", ")}`,
         queryParams
       );
     }
+    await syncKomersilChild(transactionId, { syncBersih: true });
 
     // Capture snapshot for audit log
     const snapshot = await getTransactionSnapshot(transactionId);
@@ -738,6 +757,14 @@ export const updateLinenTransaction = async (req, res) => {
       ]
     );
 
+    // Status komersil baris lama (per linen+ruangan) dipertahankan; master hanya berlaku untuk baris baru
+    const [prevRows] = await safeIKMQuery(
+      "SELECT hospital_linen_id, room_id, is_commercial FROM tr_linen_transaction_detail WHERE transaction_id = ?",
+      [id]
+    );
+    const prevCommercial = new Map(prevRows.map(r =>
+      [`${Number(r.hospital_linen_id)}|${r.room_id == null ? "" : Number(r.room_id)}`, Number(r.is_commercial) === 1 ? 1 : 0]));
+
     // Delete old details
     await safeIKMQuery(
       "DELETE FROM tr_linen_transaction_detail WHERE transaction_id = ?",
@@ -746,27 +773,32 @@ export const updateLinenTransaction = async (req, res) => {
 
     // Insert new details
     if (details && Array.isArray(details) && details.length > 0) {
+      // Linen komersil (is_commercial) ditandai; disalin ke formulir komersil anak
+      const commercialIds = await commercialLinenIds(details.map(d => d.hospital_linen_id));
       const detailValues = [];
       const queryParams = [];
       details.forEach(d => {
-        detailValues.push("(?, ?, ?, ?, ?, ?)");
+        detailValues.push("(?, ?, ?, ?, ?, ?, ?)");
+        const prevFlag = prevCommercial.get(`${Number(d.hospital_linen_id)}|${d.room_id ? Number(d.room_id) : ""}`);
         queryParams.push(
           id,
           Number(d.hospital_linen_id),
           d.room_id ? Number(d.room_id) : null,
           Number(d.qty_kotor || 0),
           d.qty_bersih !== undefined && d.qty_bersih !== null ? Number(d.qty_bersih) : null,
-          d.notes || null
+          d.notes || null,
+          prevFlag !== undefined ? prevFlag : (commercialIds.has(Number(d.hospital_linen_id)) ? 1 : 0)
         );
       });
 
       await safeIKMQuery(
         `INSERT INTO tr_linen_transaction_detail 
-         (transaction_id, hospital_linen_id, room_id, qty_kotor, qty_bersih, notes) 
+         (transaction_id, hospital_linen_id, room_id, qty_kotor, qty_bersih, notes, is_commercial) 
          VALUES ${detailValues.join(", ")}`,
         queryParams
       );
     }
+    await syncKomersilChild(id, { syncBersih: true });
 
     // Capture new snapshot
     const newSnapshot = await getTransactionSnapshot(id);
@@ -785,6 +817,12 @@ export const updateLinenTransaction = async (req, res) => {
 export const deleteLinenTransaction = async (req, res) => {
   try {
     const { id } = req.params;
+
+    // Formulir komersil anak ikut dihapus (tidak punya FK cascade)
+    const child = await deleteKomersilChild(id);
+    if (!child.ok) {
+      return res.status(400).json({ success: false, message: child.message });
+    }
 
     // Delete header (cascades automatically delete details and audit logs)
     const [result] = await safeIKMQuery(

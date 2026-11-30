@@ -5,16 +5,19 @@ import { requireAuth } from "../../../middleware/auth.js";
 import {
   getTransactions,
   getTransactionById,
+  getTransactionMemberInfo,
   getTransactionSummary,
   updateTransactionPayment,
   requestDeleteTransaction,
   approveDeleteTransaction,
+  rejectDeleteTransaction,
   getRefundRequests,
   approveRefundRequest,
   rejectRefundRequest,
   updateFulfillment,
   updateItemWorkStatus,
 } from "../../../controllers/MyWaschen/Transaction/HistoryController.js";
+import { getPaymentVoids, approvePaymentVoid, rejectPaymentVoid } from "../../../controllers/MyWaschen/Transaction/PaymentVoidController.js";
 
 // Lampiran hapus nota & bukti approve refund tidak ditulis ke disk Alsa — diteruskan ke server POS
 // (/uploads/assets/delete-request, /uploads/assets/refund-approval)
@@ -47,13 +50,18 @@ const router = express.Router();
 
 router.get("/summary", getTransactionSummary);
 router.get("/refunds", getRefundRequests);
+router.get("/payment-voids", getPaymentVoids);
+router.patch("/payment-voids/:voidId/approve", requireAuth, approvePaymentVoid);
+router.patch("/payment-voids/:voidId/reject", requireAuth, rejectPaymentVoid);
 router.patch("/refunds/:refundId/approve", requireAuth, uploadDeleteAttachment, approveRefundRequest);
 router.patch("/refunds/:refundId/reject", requireAuth, rejectRefundRequest);
 router.get("/", getTransactions);
+router.get("/:id/member-info", getTransactionMemberInfo);
 router.get("/:id", getTransactionById);
 router.patch("/:id/payment", updateTransactionPayment);
 router.patch("/:id/request-delete", uploadDeleteAttachment, requestDeleteTransaction);
 router.patch("/:id/approve-delete", requireAuth, approveDeleteTransaction);
+router.patch("/:id/reject-delete", requireAuth, rejectDeleteTransaction);
 
 router.patch("/:id/fulfillment", updateFulfillment);
 router.put("/:id/fulfillment", updateFulfillment);
