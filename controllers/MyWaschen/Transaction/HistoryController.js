@@ -280,12 +280,29 @@ export const getTransactions = async (req, res) => {
       where.push("t.is_delete_requested = 0");
     }
 
+    // Pencarian:
+    // - Nomor nota lengkap (mis. WVU240305113448569) → cari persis lewat indeks unik order_no (±10 ms).
+    //   LIKE '%…%' memindai seluruh nota (±121 rb baris, ~1 detik × 2 query) dan paling lambat justru
+    //   untuk nota yang hanya ada satu.
+    // - Selain itu / nota tidak ketemu persis → LIKE di nota + nama / HP / kode pelanggan.
+    // barcode selalu = order_no (dicek prod 2026-11-30), jadi tidak dicari terpisah.
+    let searchNeedsCustomer = false;
     if (search) {
-      where.push(
-        `(t.order_no LIKE ? OR t.barcode LIKE ? OR c.name LIKE ? OR c.phone LIKE ? OR c.customer_code LIKE ?)`
-      );
-      const like = `%${search}%`;
-      params.push(like, like, like, like, like);
+      const compact = search.replace(/\s+/g, "");
+      let exactNota = false;
+      if (/^[A-Za-z]{2,}\d{6,}$/.test(compact)) {
+        const [hit] = await safeMyWaschenQuery("SELECT id FROM tr_transaction WHERE order_no = ? LIMIT 1", [compact]);
+        exactNota = hit.length > 0;
+      }
+      if (exactNota) {
+        where.push("t.order_no = ?");
+        params.push(compact);
+      } else {
+        where.push(`(t.order_no LIKE ? OR c.name LIKE ? OR c.phone LIKE ? OR c.customer_code LIKE ?)`);
+        const like = `%${search}%`;
+        params.push(like, like, like, like);
+        searchNeedsCustomer = true;
+      }
     }
     if (outletId) {
       where.push("t.outlet_id = ?");
@@ -341,7 +358,7 @@ export const getTransactions = async (req, res) => {
     let tabCounts = null;
     if (paged) {
       // Kolom customer hanya dibutuhkan WHERE saat mencari; tanpa join hitungan ~4x lebih cepat.
-      const countFrom = `FROM tr_transaction t${search ? " LEFT JOIN mst_customer c ON c.id = t.customer_id" : ""}`;
+      const countFrom = `FROM tr_transaction t${searchNeedsCustomer ? " LEFT JOIN mst_customer c ON c.id = t.customer_id" : ""}`;
       const bandSums = Object.entries(WORK_TAB_COUNT_KEYS)
         .map(([key, sql]) => `SUM(CASE WHEN ${sql} THEN 1 ELSE 0 END) AS \`${key}\``)
         .join(", ");
