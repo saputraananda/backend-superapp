@@ -133,7 +133,10 @@ async function getOutletPettyBalance(outletId) {
        COALESCE(SUM(CASE WHEN type = 'Masuk' AND status = 'Disetujui' THEN amount ELSE 0 END), 0) AS masuk,
        COALESCE(SUM(CASE WHEN type = 'Keluar' AND status IN ('Disetujui', 'Pengajuan') THEN amount ELSE 0 END), 0) AS keluar
      FROM tr_petty_cash
-     WHERE outlet_id = ? AND status IN ('Disetujui', 'Pengajuan') AND COALESCE(is_petty_cash, 1) = 1
+     WHERE outlet_id = ? AND status IN ('Disetujui', 'Pengajuan')
+       -- Kas Masuk selalu menambah kas laci (Petty / Central Cash = asal uang);
+       -- Kas Keluar Central Cash tidak memakai kas laci. Sama dengan POS.
+       AND (type = 'Masuk' OR COALESCE(is_petty_cash, 1) = 1)
        AND ${shiftScope}`,
     [outletId, ...shiftParams]
   );
@@ -184,7 +187,7 @@ export const getPettyCashSummary = async (req, res) => {
     const [cutoffRows] = await safeMyWaschenQuery(
       `SELECT
          COALESCE(SUM(CASE WHEN type = 'Keluar' AND COALESCE(is_petty_cash, 1) = 1 THEN amount ELSE 0 END), 0) AS cutoff_out,
-         COALESCE(SUM(CASE WHEN type = 'Masuk' AND COALESCE(is_petty_cash, 1) = 1 THEN amount ELSE 0 END), 0) AS cutoff_in,
+         COALESCE(SUM(CASE WHEN type = 'Masuk' THEN amount ELSE 0 END), 0) AS cutoff_in,
          COALESCE(SUM(CASE WHEN type = 'Keluar' AND COALESCE(is_petty_cash, 1) = 0 THEN amount ELSE 0 END), 0) AS cutoff_central_out
        FROM tr_petty_cash
        WHERE ${cutoffWhere.join(" AND ")}`,
