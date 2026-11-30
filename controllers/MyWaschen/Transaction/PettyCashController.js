@@ -299,7 +299,12 @@ export const getPettyCashById = async (req, res) => {
   }
 };
 
-/** PUT /waschen/petty-cash/:id — admin koreksi isi pengajuan (hanya status Pengajuan) */
+/**
+ * PUT /waschen/petty-cash/:id — admin koreksi isi pengajuan.
+ * Boleh untuk semua status (Pengajuan / Disetujui / Ditolak); status tidak berubah.
+ * Saldo petty cash dihitung ulang dari baris Disetujui, jadi koreksi baris Disetujui langsung
+ * mengubah saldo outlet. Closing shift yang sudah tersimpan tidak ikut berubah.
+ */
 export const updatePettyCash = async (req, res) => {
   try {
     const { id } = req.params;
@@ -308,12 +313,6 @@ export const updatePettyCash = async (req, res) => {
       return res.status(404).json({ success: false, message: "Pengajuan petty cash tidak ditemukan" });
     }
     const row = rows[0];
-    if (row.status !== "Pengajuan") {
-      return res.status(400).json({
-        success: false,
-        message: `Status sudah ${row.status} — hanya pengajuan yang masih menunggu yang bisa diedit`,
-      });
-    }
 
     const type = String(req.body?.type || row.type).trim();
     const category = String(req.body?.category || row.category).trim();
