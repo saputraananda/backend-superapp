@@ -10,14 +10,85 @@ const groupBy = (rows, key) => {
   return groups;
 };
 
-export const getTrainings = async (_req, res) => {
+const validName = (value, label) => {
+  const name = String(value ?? "").trim();
+  if (!name) return { error: `Nama ${label} wajib diisi` };
+  if (name.length > 150) return { error: `Nama ${label} maksimal 150 karakter` };
+  return { name };
+};
+
+export const getMasters = async (_req, res) => {
   try {
     const [rows] = await safeAcademyQuery(
-      `SELECT t.id, t.name, t.is_active,
+      `SELECT m.id, m.name, m.is_active,
+              (SELECT COUNT(*) FROM mst_training t WHERE t.master_id = m.id) AS training_count,
+              (SELECT COUNT(*) FROM tr_training_batch b JOIN mst_training t ON t.id = b.training_id WHERE t.master_id = m.id) AS batch_count
+       FROM mst_training_master m
+       ORDER BY m.is_active DESC, m.name ASC`
+    );
+    res.json({ data: rows });
+  } catch (err) {
+    console.error("getMasters error:", err);
+    res.status(500).json({ message: "Gagal memuat master training" });
+  }
+};
+
+export const createMaster = async (req, res) => {
+  const { name, error } = validName(req.body.name, "master");
+  if (error) return res.status(400).json({ message: error });
+
+  try {
+    const [[duplicate]] = await safeAcademyQuery(`SELECT id FROM mst_training_master WHERE name = ?`, [name]);
+    if (duplicate) return res.status(400).json({ message: "Nama master sudah dipakai" });
+
+    const [result] = await safeAcademyQuery(`INSERT INTO mst_training_master (name, created_by) VALUES (?, ?)`, [
+      name,
+      req.session.employeeId,
+    ]);
+    res.status(201).json({ id: result.insertId });
+  } catch (err) {
+    console.error("createMaster error:", err);
+    res.status(500).json({ message: "Gagal membuat master training" });
+  }
+};
+
+export const updateMaster = async (req, res) => {
+  const { name, error } = validName(req.body.name, "master");
+  if (error) return res.status(400).json({ message: error });
+
+  try {
+    const [[duplicate]] = await safeAcademyQuery(`SELECT id FROM mst_training_master WHERE name = ? AND id <> ?`, [
+      name,
+      req.params.id,
+    ]);
+    if (duplicate) return res.status(400).json({ message: "Nama master sudah dipakai" });
+
+    const [result] = await safeAcademyQuery(`UPDATE mst_training_master SET name = ?, is_active = ? WHERE id = ?`, [
+      name,
+      req.body.is_active ? 1 : 0,
+      req.params.id,
+    ]);
+    if (!result.affectedRows) return res.status(404).json({ message: "Master tidak ditemukan" });
+    res.json({ message: "Master diperbarui" });
+  } catch (err) {
+    console.error("updateMaster error:", err);
+    res.status(500).json({ message: "Gagal memperbarui master training" });
+  }
+};
+
+export const getTrainings = async (req, res) => {
+  try {
+    const masterId = Number(req.query.master_id);
+    const [rows] = await safeAcademyQuery(
+      `SELECT t.id, t.name, t.is_active, t.master_id, m.name AS master_name,
               (SELECT COUNT(*) FROM mst_training_topic tp WHERE tp.training_id = t.id AND tp.is_active = 1) AS topic_count,
-              (SELECT MAX(v.version_no) FROM mst_training_version v WHERE v.training_id = t.id) AS version_no
+              (SELECT MAX(v.version_no) FROM mst_training_version v WHERE v.training_id = t.id) AS version_no,
+              (SELECT COUNT(*) FROM tr_training_batch b WHERE b.training_id = t.id) AS batch_count
        FROM mst_training t
-       ORDER BY t.is_active DESC, t.name ASC`
+       JOIN mst_training_master m ON m.id = t.master_id
+       ${masterId ? "WHERE t.master_id = ?" : ""}
+       ORDER BY t.is_active DESC, t.name ASC`,
+      masterId ? [masterId] : []
     );
     res.json({ data: rows });
   } catch (err) {
@@ -29,7 +100,10 @@ export const getTrainings = async (_req, res) => {
 export const getTrainingById = async (req, res) => {
   try {
     const { id } = req.params;
-    const [[training]] = await safeAcademyQuery(`SELECT * FROM mst_training WHERE id = ?`, [id]);
+    const [[training]] = await safeAcademyQuery(
+      `SELECT t.*, m.name AS master_name FROM mst_training t JOIN mst_training_master m ON m.id = t.master_id WHERE t.id = ?`,
+      [id]
+    );
     if (!training) return res.status(404).json({ message: "Training tidak ditemukan" });
 
     const [topics] = await safeAcademyQuery(
@@ -64,7 +138,7 @@ export const getTrainingById = async (req, res) => {
       [version.id]
     );
     const [indicators] = await safeAcademyQuery(
-      `SELECT category, topic_id, indicator_text FROM mst_mentor_indicator WHERE version_id = ? ORDER BY sort_order, id`,
+      `SELECT category, topic_id, sikap_criterion_id, indicator_text FROM mst_mentor_indicator WHERE version_id = ? ORDER BY sort_order, id`,
       [version.id]
     );
 
@@ -94,12 +168,27 @@ export const getTrainingById = async (req, res) => {
 export const createTraining = async (req, res) => {
   const name = String(req.body.name ?? "").trim();
   if (!name) return res.status(400).json({ message: "Nama training wajib diisi" });
+  if (name.length > 150) return res.status(400).json({ message: "Nama training maksimal 150 karakter" });
 
   const conn = await academyPool.getConnection();
   try {
     await conn.beginTransaction();
     const userId = req.session.employeeId;
-    const [training] = await conn.query(`INSERT INTO mst_training (name, created_by) VALUES (?, ?)`, [name, userId]);
+    const [[master]] = await conn.query(`SELECT id FROM mst_training_master WHERE id = ?`, [req.body.master_id]);
+    if (!master) {
+      await conn.rollback();
+      return res.status(400).json({ message: "Master wajib dipilih" });
+    }
+    const [[duplicate]] = await conn.query(`SELECT id FROM mst_training WHERE master_id = ? AND name = ?`, [master.id, name]);
+    if (duplicate) {
+      await conn.rollback();
+      return res.status(400).json({ message: "Nama jenis sudah dipakai di master ini" });
+    }
+    const [training] = await conn.query(`INSERT INTO mst_training (master_id, name, created_by) VALUES (?, ?, ?)`, [
+      master.id,
+      name,
+      userId,
+    ]);
     await conn.query(
       `INSERT INTO mst_training_version (training_id, version_no, created_by) VALUES (?, 1, ?)`,
       [training.insertId, userId]
@@ -121,6 +210,13 @@ export const updateTraining = async (req, res) => {
   if (name.length > 150) return res.status(400).json({ message: "Nama training maksimal 150 karakter" });
 
   try {
+    const [[duplicate]] = await safeAcademyQuery(
+      `SELECT d.id FROM mst_training d JOIN mst_training t ON t.master_id = d.master_id
+       WHERE t.id = ? AND d.name = ? AND d.id <> t.id`,
+      [req.params.id, name]
+    );
+    if (duplicate) return res.status(400).json({ message: "Nama jenis sudah dipakai di master ini" });
+
     const [result] = await safeAcademyQuery(`UPDATE mst_training SET name = ?, is_active = ? WHERE id = ?`, [
       name,
       req.body.is_active ? 1 : 0,
@@ -168,6 +264,65 @@ export const updateTopic = async (req, res) => {
   } catch (err) {
     console.error("updateTopic error:", err);
     res.status(500).json({ message: "Gagal memperbarui topik" });
+  }
+};
+
+export const getTopics = async (req, res) => {
+  try {
+    const trainingId = Number(req.query.training_id);
+    if (!trainingId) return res.status(400).json({ message: "Jenis wajib dipilih" });
+
+    const [rows] = await safeAcademyQuery(
+      `SELECT tp.id, tp.name, tp.is_active,
+              (SELECT COUNT(*) FROM mst_question q WHERE q.topic_id = tp.id) AS question_count,
+              (SELECT COUNT(*) FROM mst_mentor_indicator i WHERE i.topic_id = tp.id) AS indicator_count,
+              (SELECT COUNT(*) FROM tr_participant_topic pt WHERE pt.topic_id = tp.id) AS participant_count
+       FROM mst_training_topic tp
+       WHERE tp.training_id = ?
+       ORDER BY tp.is_active DESC, tp.id ASC`,
+      [trainingId]
+    );
+    res.json({ data: rows.map((r) => ({ ...r, is_active: Boolean(r.is_active) })) });
+  } catch (err) {
+    console.error("getTopics error:", err);
+    res.status(500).json({ message: "Gagal memuat topik" });
+  }
+};
+
+/**
+ * Topik hanya boleh dihapus bila tidak punya soal dan indikator mentor (isi yang memengaruhi tes dan nilai).
+ * Pilihan peserta untuk topik itu ikut dihapus; topik tanpa soal dan indikator tidak ikut tes maupun penilaian.
+ */
+export const deleteTopic = async (req, res) => {
+  const conn = await academyPool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [[topic]] = await conn.query(`SELECT id FROM mst_training_topic WHERE id = ? FOR UPDATE`, [req.params.topicId]);
+    if (!topic) {
+      await conn.rollback();
+      return res.status(404).json({ message: "Topik tidak ditemukan" });
+    }
+
+    const [[{ used }]] = await conn.query(
+      `SELECT (SELECT COUNT(*) FROM mst_question WHERE topic_id = ?) + (SELECT COUNT(*) FROM mst_mentor_indicator WHERE topic_id = ?)
+            + (SELECT COUNT(*) FROM mst_ojt_subskill WHERE topic_id = ?) AS used`,
+      [topic.id, topic.id, topic.id]
+    );
+    if (used) {
+      await conn.rollback();
+      return res.status(400).json({ message: "Topik sudah dipakai soal, indikator, atau sub-skill OJT, nonaktifkan saja" });
+    }
+
+    await conn.query(`DELETE FROM tr_participant_topic WHERE topic_id = ?`, [topic.id]);
+    await conn.query(`DELETE FROM mst_training_topic WHERE id = ?`, [topic.id]);
+    await conn.commit();
+    res.json({ message: "Topik dihapus" });
+  } catch (err) {
+    await conn.rollback();
+    console.error("deleteTopic error:", err);
+    res.status(500).json({ message: "Gagal menghapus topik" });
+  } finally {
+    conn.release();
   }
 };
 

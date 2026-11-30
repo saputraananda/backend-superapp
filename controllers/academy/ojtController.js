@@ -8,20 +8,20 @@ import {
   ojtPhase,
   scorableDates,
   summarizeCriterion,
-  validateOjtPayload,
   validateSubskillOrder,
+  validateSubskillTopic,
 } from "./utils/academyOjt.js";
 
 const MAX_NAME_LENGTH = 200;
 
-const endDateOf = (ojt) => addDays(ojt.start_date, ojt.days - 1);
+export const endDateOf = (ojt) => addDays(ojt.start_date, ojt.days - 1);
 
-async function getToday() {
+export async function getToday() {
   const [[row]] = await safeAcademyQuery(`SELECT CURDATE() AS today`);
   return row.today;
 }
 
-async function getNames(employeeIds) {
+export async function getNames(employeeIds) {
   if (!employeeIds.length) return new Map();
   const [rows] = await safeQuery(`SELECT employee_id, full_name FROM mst_employee WHERE employee_id IN (?)`, [
     [...new Set(employeeIds)],
@@ -30,7 +30,7 @@ async function getNames(employeeIds) {
 }
 
 /** Sub-skill OJT dikelompokkan per kriteria: Map criterion_id ke id sub-skill. */
-function subskillIdsByCriterion(subskills) {
+export function subskillIdsByCriterion(subskills) {
   const byCriterion = new Map();
   for (const s of subskills) {
     if (!byCriterion.has(s.criterion_id)) byCriterion.set(s.criterion_id, []);
@@ -43,7 +43,7 @@ function subskillIdsByCriterion(subskills) {
  * Jumlah penilaian yang sudah masuk dan totalnya (2 untuk tiap kriteria: hari pertama dan hari terakhir).
  * ojt = { start_date, days }; subskills = baris tr_ojt_subskill OJT itu; scoreRows = baris tr_ojt_score OJT itu.
  */
-function assessmentCounts(ojt, subskills, scoreRows) {
+export function assessmentCounts(ojt, subskills, scoreRows) {
   const byCriterion = subskillIdsByCriterion(subskills);
   const dates = scorableDates(ojt.start_date, ojt.days);
   let scored = 0;
@@ -53,11 +53,21 @@ function assessmentCounts(ojt, subskills, scoreRows) {
 
 // ─── Master kriteria dan sub-skill ────────────────────────────────────────
 
-export const getOjtCriteria = async (_req, res) => {
+export const getOjtCriteria = async (req, res) => {
   try {
-    const [rows] = await safeAcademyQuery(`SELECT id, name, is_active FROM mst_ojt_criterion ORDER BY is_active DESC, name`);
+    const masterId = Number(req.query.master_id);
+    const [rows] = await safeAcademyQuery(
+      `SELECT c.id, c.master_id, m.name AS master_name, c.name, c.is_active, c.training_id, t.name AS training_name,
+              (SELECT COUNT(*) FROM tr_ojt_batch b WHERE b.criterion_id = c.id) AS batch_count
+       FROM mst_ojt_criterion c JOIN mst_ojt_master m ON m.id = c.master_id
+       LEFT JOIN mst_training t ON t.id = c.training_id
+       ${masterId ? "WHERE c.master_id = ?" : ""} ORDER BY c.is_active DESC, c.name`,
+      masterId ? [masterId] : []
+    );
     const [subskills] = await safeAcademyQuery(
-      `SELECT id, criterion_id, name, is_active FROM mst_ojt_subskill ORDER BY sort_order, id`
+      `SELECT s.id, s.criterion_id, s.name, s.is_active, s.topic_id, tp.name AS topic_name
+       FROM mst_ojt_subskill s LEFT JOIN mst_training_topic tp ON tp.id = s.topic_id
+       ORDER BY s.sort_order, s.id`
     );
     res.json({
       data: rows.map((r) => ({
@@ -65,7 +75,7 @@ export const getOjtCriteria = async (_req, res) => {
         is_active: Boolean(r.is_active),
         subskills: subskills
           .filter((s) => s.criterion_id === r.id)
-          .map((s) => ({ id: s.id, name: s.name, is_active: Boolean(s.is_active) })),
+          .map((s) => ({ id: s.id, name: s.name, is_active: Boolean(s.is_active), topic_id: s.topic_id, topic_name: s.topic_name })),
       })),
     });
   } catch (err) {
@@ -74,49 +84,119 @@ export const getOjtCriteria = async (_req, res) => {
   }
 };
 
-/** Nama kriteria: wajib, maksimal 200 karakter, tidak boleh kembar (huruf besar kecil dianggap sama). */
-async function checkCriterionName(name, exceptId = 0) {
-  if (!name) return "Nama kriteria wajib diisi";
-  if (name.length > MAX_NAME_LENGTH) return `Nama kriteria maksimal ${MAX_NAME_LENGTH} karakter`;
-  const [same] = await safeAcademyQuery(`SELECT id FROM mst_ojt_criterion WHERE LOWER(name) = LOWER(?) AND id <> ? LIMIT 1`, [
-    name,
-    exceptId,
-  ]);
-  return same.length ? "Kriteria dengan nama itu sudah ada" : null;
+/** Satu jenis OJT. 404 bila tidak ada. */
+export const getOjtCriterionById = async (req, res) => {
+  try {
+    const [[row]] = await safeAcademyQuery(
+      `SELECT c.id, c.master_id, m.name AS master_name, c.name, c.is_active, c.training_id, t.name AS training_name,
+              (SELECT COUNT(*) FROM tr_ojt_batch b WHERE b.criterion_id = c.id) AS batch_count,
+              (SELECT COUNT(*) FROM mst_ojt_subskill s WHERE s.criterion_id = c.id) AS subskill_count
+       FROM mst_ojt_criterion c JOIN mst_ojt_master m ON m.id = c.master_id
+       LEFT JOIN mst_training t ON t.id = c.training_id WHERE c.id = ?`,
+      [req.params.id]
+    );
+    if (!row) return res.status(404).json({ message: "Jenis tidak ditemukan" });
+    res.json({ data: { ...row, is_active: Boolean(row.is_active) } });
+  } catch (err) {
+    console.error("getOjtCriterionById error:", err);
+    res.status(500).json({ message: "Gagal memuat jenis OJT" });
+  }
+};
+
+/** Nama jenis: wajib, maksimal 200 karakter, tidak boleh kembar di master yang sama (huruf besar kecil dianggap sama). */
+async function checkCriterionName(name, masterId, exceptId = 0) {
+  if (!name) return "Nama jenis wajib diisi";
+  if (name.length > MAX_NAME_LENGTH) return `Nama jenis maksimal ${MAX_NAME_LENGTH} karakter`;
+  const [same] = await safeAcademyQuery(
+    `SELECT id FROM mst_ojt_criterion WHERE master_id = ? AND LOWER(name) = LOWER(?) AND id <> ? LIMIT 1`,
+    [masterId, name, exceptId]
+  );
+  return same.length ? "Jenis dengan nama itu sudah ada di master ini" : null;
+}
+
+/** Jenis training yang ditautkan ke jenis OJT: wajib dan harus ada. */
+async function checkTrainingId(trainingId) {
+  if (!Number.isInteger(trainingId)) return "Jenis training wajib dipilih";
+  const [[training]] = await safeAcademyQuery(`SELECT id FROM mst_training WHERE id = ?`, [trainingId]);
+  return training ? null : "Jenis training wajib dipilih";
 }
 
 export const createOjtCriterion = async (req, res) => {
   try {
+    const [[master]] = await safeAcademyQuery(`SELECT id FROM mst_ojt_master WHERE id = ?`, [req.body.master_id]);
+    if (!master) return res.status(400).json({ message: "Master wajib dipilih" });
+
     const name = String(req.body.name ?? "").trim();
-    const problem = await checkCriterionName(name);
+    const problem = (await checkCriterionName(name, master.id)) ?? (await checkTrainingId(req.body.training_id));
     if (problem) return res.status(400).json({ message: problem });
 
-    const [result] = await safeAcademyQuery(`INSERT INTO mst_ojt_criterion (name, created_by) VALUES (?, ?)`, [
-      name,
-      req.session.employeeId,
-    ]);
-    res.status(201).json({ id: result.insertId, message: "Kriteria ditambahkan" });
+    const [result] = await safeAcademyQuery(
+      `INSERT INTO mst_ojt_criterion (master_id, training_id, name, created_by) VALUES (?, ?, ?, ?)`,
+      [master.id, req.body.training_id, name, req.session.employeeId]
+    );
+    res.status(201).json({ id: result.insertId, message: "Jenis ditambahkan" });
   } catch (err) {
     console.error("createOjtCriterion error:", err);
-    res.status(500).json({ message: "Gagal menambah kriteria" });
+    res.status(500).json({ message: "Gagal menambah jenis" });
   }
 };
 
 export const updateOjtCriterion = async (req, res) => {
   try {
-    const [[current]] = await safeAcademyQuery(`SELECT id, name, is_active FROM mst_ojt_criterion WHERE id = ?`, [req.params.id]);
-    if (!current) return res.status(404).json({ message: "Kriteria tidak ditemukan" });
+    const [[current]] = await safeAcademyQuery(`SELECT id, master_id, training_id, name, is_active FROM mst_ojt_criterion WHERE id = ?`, [
+      req.params.id,
+    ]);
+    if (!current) return res.status(404).json({ message: "Jenis tidak ditemukan" });
 
     const name = req.body.name === undefined ? current.name : String(req.body.name).trim();
-    const problem = await checkCriterionName(name, current.id);
+    let problem = await checkCriterionName(name, current.master_id, current.id);
+    const trainingId = req.body.training_id === undefined ? current.training_id : req.body.training_id;
+    if (!problem && trainingId !== current.training_id) {
+      problem = await checkTrainingId(trainingId);
+      if (!problem) {
+        const [[{ withTopic }]] = await safeAcademyQuery(
+          `SELECT COUNT(*) AS withTopic FROM mst_ojt_subskill WHERE criterion_id = ? AND topic_id IS NOT NULL`,
+          [current.id]
+        );
+        if (withTopic) problem = "Training tidak bisa diganti karena sub-skill sudah punya topik";
+      }
+    }
     if (problem) return res.status(400).json({ message: problem });
     const isActive = req.body.is_active === undefined ? current.is_active : req.body.is_active ? 1 : 0;
 
-    await safeAcademyQuery(`UPDATE mst_ojt_criterion SET name = ?, is_active = ? WHERE id = ?`, [name, isActive, current.id]);
-    res.json({ message: "Kriteria diperbarui" });
+    await safeAcademyQuery(`UPDATE mst_ojt_criterion SET name = ?, is_active = ?, training_id = ? WHERE id = ?`, [
+      name,
+      isActive,
+      trainingId,
+      current.id,
+    ]);
+    res.json({ message: "Jenis diperbarui" });
   } catch (err) {
     console.error("updateOjtCriterion error:", err);
-    res.status(500).json({ message: "Gagal memperbarui kriteria" });
+    res.status(500).json({ message: "Gagal memperbarui jenis" });
+  }
+};
+
+/** Jenis hanya boleh dihapus bila kosong: tanpa sub-skill, tanpa salinan di OJT, tanpa foto, dan tanpa batch OJT. */
+export const deleteOjtCriterion = async (req, res) => {
+  try {
+    const [[criterion]] = await safeAcademyQuery(`SELECT id FROM mst_ojt_criterion WHERE id = ?`, [req.params.id]);
+    if (!criterion) return res.status(404).json({ message: "Kriteria tidak ditemukan" });
+
+    const [[{ used }]] = await safeAcademyQuery(
+      `SELECT (SELECT COUNT(*) FROM mst_ojt_subskill WHERE criterion_id = ?)
+            + (SELECT COUNT(*) FROM tr_ojt_subskill WHERE criterion_id = ?)
+            + (SELECT COUNT(*) FROM tr_ojt_photo WHERE criterion_id = ?)
+            + (SELECT COUNT(*) FROM tr_ojt_batch WHERE criterion_id = ?) AS used`,
+      [criterion.id, criterion.id, criterion.id, criterion.id]
+    );
+    if (used) return res.status(400).json({ message: "Jenis sudah punya isi, nonaktifkan saja" });
+
+    await safeAcademyQuery(`DELETE FROM mst_ojt_criterion WHERE id = ?`, [criterion.id]);
+    res.json({ message: "Jenis dihapus" });
+  } catch (err) {
+    console.error("deleteOjtCriterion error:", err);
+    res.status(500).json({ message: "Gagal menghapus jenis" });
   }
 };
 
@@ -131,13 +211,21 @@ async function checkSubskillName(criterionId, name, exceptId = 0) {
   return same.length ? "Sub-skill dengan nama itu sudah ada di kriteria ini" : null;
 }
 
+/** Topik sub-skill harus topik aktif milik jenis training jenis OJT-nya (allowInactive: topik lama yang tidak berubah). */
+async function checkSubskillTopic(trainingId, topicId, allowInactive = false) {
+  const [[topic]] = Number.isInteger(topicId)
+    ? await safeAcademyQuery(`SELECT training_id, is_active FROM mst_training_topic WHERE id = ?`, [topicId])
+    : [[undefined]];
+  return validateSubskillTopic(trainingId, topic, topicId, { allowInactive });
+}
+
 export const createOjtSubskill = async (req, res) => {
   try {
-    const [[criterion]] = await safeAcademyQuery(`SELECT id FROM mst_ojt_criterion WHERE id = ?`, [req.params.id]);
+    const [[criterion]] = await safeAcademyQuery(`SELECT id, training_id FROM mst_ojt_criterion WHERE id = ?`, [req.params.id]);
     if (!criterion) return res.status(404).json({ message: "Kriteria tidak ditemukan" });
 
     const name = String(req.body.name ?? "").trim();
-    const problem = await checkSubskillName(criterion.id, name);
+    const problem = (await checkSubskillName(criterion.id, name)) ?? (await checkSubskillTopic(criterion.training_id, req.body.topic_id));
     if (problem) return res.status(400).json({ message: problem });
 
     const [[{ next }]] = await safeAcademyQuery(
@@ -145,8 +233,8 @@ export const createOjtSubskill = async (req, res) => {
       [criterion.id]
     );
     const [result] = await safeAcademyQuery(
-      `INSERT INTO mst_ojt_subskill (criterion_id, name, sort_order, created_by) VALUES (?, ?, ?, ?)`,
-      [criterion.id, name, next, req.session.employeeId]
+      `INSERT INTO mst_ojt_subskill (criterion_id, topic_id, name, sort_order, created_by) VALUES (?, ?, ?, ?, ?)`,
+      [criterion.id, req.body.topic_id, name, next, req.session.employeeId]
     );
     res.status(201).json({ id: result.insertId, message: "Sub-skill ditambahkan" });
   } catch (err) {
@@ -190,17 +278,28 @@ export const reorderOjtSubskills = async (req, res) => {
 
 export const updateOjtSubskill = async (req, res) => {
   try {
-    const [[current]] = await safeAcademyQuery(`SELECT id, criterion_id, name, is_active FROM mst_ojt_subskill WHERE id = ?`, [
+    const [[current]] = await safeAcademyQuery(`SELECT id, criterion_id, topic_id, name, is_active FROM mst_ojt_subskill WHERE id = ?`, [
       req.params.id,
     ]);
     if (!current) return res.status(404).json({ message: "Sub-skill tidak ditemukan" });
 
     const name = req.body.name === undefined ? current.name : String(req.body.name).trim();
-    const problem = await checkSubskillName(current.criterion_id, name, current.id);
-    if (problem) return res.status(400).json({ message: problem });
     const isActive = req.body.is_active === undefined ? current.is_active : req.body.is_active ? 1 : 0;
+    const topicId = req.body.topic_id === undefined ? current.topic_id : req.body.topic_id;
+    let problem = await checkSubskillName(current.criterion_id, name, current.id);
+    // Sub-skill nonaktif boleh tanpa topik; yang aktif wajib bertopik.
+    if (!problem && isActive) {
+      const [[criterion]] = await safeAcademyQuery(`SELECT training_id FROM mst_ojt_criterion WHERE id = ?`, [current.criterion_id]);
+      problem = await checkSubskillTopic(criterion.training_id, topicId, topicId === current.topic_id);
+    }
+    if (problem) return res.status(400).json({ message: problem });
 
-    await safeAcademyQuery(`UPDATE mst_ojt_subskill SET name = ?, is_active = ? WHERE id = ?`, [name, isActive, current.id]);
+    await safeAcademyQuery(`UPDATE mst_ojt_subskill SET name = ?, is_active = ?, topic_id = ? WHERE id = ?`, [
+      name,
+      isActive,
+      topicId ?? null,
+      current.id,
+    ]);
     res.json({ message: "Sub-skill diperbarui" });
   } catch (err) {
     console.error("updateOjtSubskill error:", err);
@@ -208,88 +307,18 @@ export const updateOjtSubskill = async (req, res) => {
   }
 };
 
-// ─── Pilihan untuk form OJT ───────────────────────────────────────────────
-
-/** Peserta batch yang aktif (kecuali tidak hadir) dengan hasil apa pun, karyawan untuk pemantau, dan kriteria aktif yang punya sub-skill aktif. */
-export const getOjtOptions = async (_req, res) => {
-  try {
-    const [participants] = await safeAcademyQuery(
-      `SELECT p.id AS participant_id, p.employee_id, p.result_status, b.start_at, t.name AS training_name
-       FROM tr_participant p
-       JOIN tr_training_batch b ON b.id = p.batch_id
-       JOIN mst_training t ON t.id = b.training_id
-       WHERE p.status <> 'ABSENT' AND b.status = 'SCHEDULED'
-       ORDER BY b.start_at DESC, p.id DESC`
-    );
-    const names = await getNames(participants.map((p) => p.employee_id));
-    const employees = await getWaschenEmployees();
-    const [criteria] = await safeAcademyQuery(`SELECT id, name FROM mst_ojt_criterion WHERE is_active = 1 ORDER BY name`);
-    const [subskills] = await safeAcademyQuery(
-      `SELECT id, criterion_id, name FROM mst_ojt_subskill WHERE is_active = 1 ORDER BY sort_order, id`
-    );
-
-    res.json({
-      participants: participants.map((p) => ({ ...p, full_name: names.get(p.employee_id) ?? "Karyawan tidak ditemukan" })),
-      employees: employees.map((e) => ({ employee_id: e.employee_id, full_name: e.full_name, position_name: e.position_name })),
-      criteria: criteria
-        .map((c) => ({ ...c, subskills: subskills.filter((s) => s.criterion_id === c.id).map(({ id, name }) => ({ id, name })) }))
-        .filter((c) => c.subskills.length),
-    });
-  } catch (err) {
-    console.error("getOjtOptions error:", err);
-    res.status(500).json({ message: "Gagal memuat pilihan OJT" });
-  }
-};
-
-// ─── OJT ──────────────────────────────────────────────────────────────────
-
-export const getOjtList = async (_req, res) => {
-  try {
-    const [ojts] = await safeAcademyQuery(
-      `SELECT o.id, o.employee_id, o.start_date, o.days, t.name AS training_name
-       FROM tr_ojt o
-       JOIN tr_participant p ON p.id = o.participant_id
-       JOIN tr_training_batch b ON b.id = p.batch_id
-       JOIN mst_training t ON t.id = b.training_id
-       ORDER BY o.start_date DESC, o.id DESC`
-    );
-    if (!ojts.length) return res.json({ data: [] });
-
-    const ids = ojts.map((o) => o.id);
-    const [subskills] = await safeAcademyQuery(`SELECT id, ojt_id, criterion_id FROM tr_ojt_subskill WHERE ojt_id IN (?)`, [ids]);
-    const [scores] = await safeAcademyQuery(
-      `SELECT ojt_id, score_date, ojt_subskill_id, score FROM tr_ojt_score WHERE ojt_id IN (?)`,
-      [ids]
-    );
-    const names = await getNames(ojts.map((o) => o.employee_id));
-    const today = await getToday();
-
-    res.json({
-      data: ojts.map((o) => {
-        const end = endDateOf(o);
-        return {
-          ...o,
-          full_name: names.get(o.employee_id) ?? "Karyawan tidak ditemukan",
-          end_date: end,
-          phase: ojtPhase(o.start_date, end, today),
-          ...assessmentCounts(o, subskills.filter((s) => s.ojt_id === o.id), scores.filter((s) => s.ojt_id === o.id)),
-        };
-      }),
-    });
-  } catch (err) {
-    console.error("getOjtList error:", err);
-    res.status(500).json({ message: "Gagal memuat daftar OJT" });
-  }
-};
+// ─── OJT per orang ────────────────────────────────────────────────────────
 
 export const getOjtById = async (req, res) => {
   try {
     const [[ojt]] = await safeAcademyQuery(
-      `SELECT o.id, o.participant_id, o.employee_id, o.start_date, o.days, t.name AS training_name, p.result_status
+      `SELECT o.id, o.ojt_batch_id, o.participant_id, o.employee_id, o.start_date, o.days, p.result_status,
+              CONCAT(m.name, ' · ', c.name, ' · Batch ', ob.batch_no) AS batch_label
        FROM tr_ojt o
-       JOIN tr_participant p ON p.id = o.participant_id
-       JOIN tr_training_batch b ON b.id = p.batch_id
-       JOIN mst_training t ON t.id = b.training_id
+       JOIN tr_ojt_batch ob ON ob.id = o.ojt_batch_id
+       JOIN mst_ojt_criterion c ON c.id = ob.criterion_id
+       JOIN mst_ojt_master m ON m.id = c.master_id
+       LEFT JOIN tr_participant p ON p.id = o.participant_id
        WHERE o.id = ?`,
       [req.params.id]
     );
@@ -364,7 +393,8 @@ export const getOjtById = async (req, res) => {
         participant_id: ojt.participant_id,
         employee_id: ojt.employee_id,
         full_name: names.get(ojt.employee_id) ?? "Karyawan tidak ditemukan",
-        training_name: ojt.training_name,
+        ojt_batch_id: ojt.ojt_batch_id,
+        batch_label: ojt.batch_label,
         result_status: ojt.result_status,
         start_date: ojt.start_date,
         end_date: end,
@@ -381,23 +411,26 @@ export const getOjtById = async (req, res) => {
 };
 
 /** Pemantau harus karyawan Waschen aktif. Mengembalikan pesan error atau null. */
-async function checkObservers(observerIds) {
+export async function checkObservers(observerIds) {
   const found = await getWaschenEmployees(observerIds);
   return found.length === observerIds.length ? null : "Ada pemantau yang bukan karyawan Waschen aktif";
 }
 
 /** Kriteria harus ada, aktif, dan punya minimal satu sub-skill aktif. Mengembalikan pesan error atau null. */
-async function checkCriteria(criterionIds) {
+export async function checkCriteria(criterionIds) {
   const [rows] = await safeAcademyQuery(
     `SELECT c.id FROM mst_ojt_criterion c
      WHERE c.id IN (?) AND c.is_active = 1
-       AND EXISTS (SELECT 1 FROM mst_ojt_subskill s WHERE s.criterion_id = c.id AND s.is_active = 1)`,
+       AND EXISTS (SELECT 1 FROM mst_ojt_subskill s WHERE s.criterion_id = c.id AND s.is_active = 1)
+       AND NOT EXISTS (SELECT 1 FROM mst_ojt_subskill s2 WHERE s2.criterion_id = c.id AND s2.is_active = 1 AND s2.topic_id IS NULL)`,
     [criterionIds]
   );
-  return rows.length === criterionIds.length ? null : "Ada kriteria yang tidak ditemukan, nonaktif, atau belum punya sub-skill";
+  return rows.length === criterionIds.length
+    ? null
+    : "Ada kriteria yang tidak ditemukan, nonaktif, belum punya sub-skill, atau ada sub-skill aktif tanpa topik";
 }
 
-const insertRows = (conn, table, column, ojtId, values, userId) =>
+export const insertRows = (conn, table, column, ojtId, values, userId) =>
   Promise.all(
     values.map((value) =>
       conn.query(`INSERT INTO ${table} (ojt_id, ${column}, created_by) VALUES (?, ?, ?)`, [ojtId, value, userId])
@@ -405,7 +438,7 @@ const insertRows = (conn, table, column, ojtId, values, userId) =>
   );
 
 /** Menyalin sub-skill aktif dari kriteria terpilih ke OJT ini. Setelah ini daftar OJT tidak ikut berubah bila master berubah. */
-const snapshotSubskills = (conn, ojtId, criterionIds, userId) =>
+export const snapshotSubskills = (conn, ojtId, criterionIds, userId) =>
   conn.query(
     `INSERT INTO tr_ojt_subskill (ojt_id, criterion_id, subskill_id, criterion_name, name, sort_order, created_by)
      SELECT ?, c.id, s.id, c.name, s.name, s.sort_order, ?
@@ -414,93 +447,3 @@ const snapshotSubskills = (conn, ojtId, criterionIds, userId) =>
     [ojtId, userId, criterionIds]
   );
 
-export const createOjt = async (req, res) => {
-  const body = req.body;
-  const invalid = validateOjtPayload(body);
-  if (invalid) return res.status(400).json({ message: invalid });
-
-  try {
-    const [[participant]] = await safeAcademyQuery(
-      `SELECT p.id, p.employee_id FROM tr_participant p
-       JOIN tr_training_batch b ON b.id = p.batch_id
-       WHERE p.id = ? AND p.status <> 'ABSENT' AND b.status = 'SCHEDULED'`,
-      [body.participant_id]
-    );
-    if (!participant) return res.status(400).json({ message: "Peserta tidak bisa diberi OJT (tidak hadir atau batch sudah tidak aktif)" });
-    const problem = (await checkObservers(body.observer_ids)) ?? (await checkCriteria(body.criterion_ids));
-    if (problem) return res.status(400).json({ message: problem });
-
-    const userId = req.session.employeeId;
-    const conn = await academyPool.getConnection();
-    try {
-      await conn.beginTransaction();
-      const [ojt] = await conn.query(
-        `INSERT INTO tr_ojt (participant_id, employee_id, start_date, days, created_by) VALUES (?, ?, ?, ?, ?)`,
-        [participant.id, participant.employee_id, body.start_date, body.days, userId]
-      );
-      await insertRows(conn, "tr_ojt_observer", "employee_id", ojt.insertId, body.observer_ids, userId);
-      await snapshotSubskills(conn, ojt.insertId, body.criterion_ids, userId);
-      await conn.commit();
-      res.status(201).json({ id: ojt.insertId, message: "OJT dibuat" });
-    } catch (err) {
-      await conn.rollback();
-      throw err;
-    } finally {
-      conn.release();
-    }
-  } catch (err) {
-    console.error("createOjt error:", err);
-    res.status(500).json({ message: "Gagal membuat OJT" });
-  }
-};
-
-/** Mengubah tanggal, jumlah hari, dan pemantau. Kriteria hanya bisa diubah selama belum ada nilai; kalau diubah, sub-skill disalin ulang dari master. */
-export const updateOjt = async (req, res) => {
-  const conn = await academyPool.getConnection();
-  const fail = async (status, message) => {
-    await conn.rollback();
-    res.status(status).json({ message });
-  };
-
-  try {
-    await conn.beginTransaction();
-    const [[current]] = await conn.query(`SELECT id, participant_id FROM tr_ojt WHERE id = ? FOR UPDATE`, [req.params.id]);
-    if (!current) return await fail(404, "OJT tidak ditemukan");
-
-    const body = { ...req.body, participant_id: current.participant_id };
-    const invalid = validateOjtPayload(body);
-    if (invalid) return await fail(400, invalid);
-
-    const [scored] = await conn.query(`SELECT DISTINCT score_date FROM tr_ojt_score WHERE ojt_id = ?`, [current.id]);
-    const [photoDates] = await conn.query(`SELECT DISTINCT photo_date FROM tr_ojt_photo WHERE ojt_id = ?`, [current.id]);
-    const allowed = new Set(scorableDates(body.start_date, body.days));
-    if (scored.some((s) => !allowed.has(s.score_date)) || photoDates.some((p) => !allowed.has(p.photo_date))) {
-      return await fail(400, "Hari pertama atau hari terakhir yang sudah dinilai atau punya foto tidak boleh berubah");
-    }
-
-    const [existing] = await conn.query(`SELECT DISTINCT criterion_id FROM tr_ojt_subskill WHERE ojt_id = ?`, [current.id]);
-    const existingIds = new Set(existing.map((c) => c.criterion_id));
-    const sameCriteria = existingIds.size === body.criterion_ids.length && body.criterion_ids.every((id) => existingIds.has(id));
-    if (!sameCriteria && (scored.length || photoDates.length)) return await fail(400, "Kriteria tidak bisa diubah setelah ada nilai atau foto");
-
-    const problem = (await checkObservers(body.observer_ids)) ?? (sameCriteria ? null : await checkCriteria(body.criterion_ids));
-    if (problem) return await fail(400, problem);
-
-    const userId = req.session.employeeId;
-    await conn.query(`UPDATE tr_ojt SET start_date = ?, days = ? WHERE id = ?`, [body.start_date, body.days, current.id]);
-    await conn.query(`DELETE FROM tr_ojt_observer WHERE ojt_id = ?`, [current.id]);
-    await insertRows(conn, "tr_ojt_observer", "employee_id", current.id, body.observer_ids, userId);
-    if (!sameCriteria) {
-      await conn.query(`DELETE FROM tr_ojt_subskill WHERE ojt_id = ?`, [current.id]);
-      await snapshotSubskills(conn, current.id, body.criterion_ids, userId);
-    }
-    await conn.commit();
-    res.json({ message: "OJT diperbarui" });
-  } catch (err) {
-    await conn.rollback();
-    console.error("updateOjt error:", err);
-    res.status(500).json({ message: "Gagal memperbarui OJT" });
-  } finally {
-    conn.release();
-  }
-};

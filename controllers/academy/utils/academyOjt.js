@@ -1,4 +1,4 @@
-// Aturan OJT Alora Academy. Salinan dari waschen-mobile/api/utils/academyOjt.js (di sana tanpa validateOjtPayload):
+// Aturan OJT Alora Academy. Salinan dari waschen-mobile/api/utils/academyOjt.js (di sana tanpa validateOjtPayload dan validateSubskillTopic):
 // kalau aturan berubah, ubah keduanya bersamaan.
 import { averageScore } from "./academyScoring.js";
 
@@ -119,5 +119,18 @@ export function validateOjtPayload(body) {
   }
   if (!uniqueIntegers(body.observer_ids)) return "Pemantau wajib dipilih, tanpa duplikat";
   if (!uniqueIntegers(body.criterion_ids)) return "Kriteria penilaian wajib dipilih, tanpa duplikat";
+  return null;
+}
+
+/**
+ * Topik sub-skill: wajib, harus milik jenis training yang ditautkan ke jenis OJT, dan aktif (kecuali allowInactive untuk topik lama yang tidak berubah).
+ * topic = baris mst_training_topic ({ training_id, is_active }) atau undefined bila tidak ditemukan. Mengembalikan pesan error, atau null.
+ */
+export function validateSubskillTopic(trainingId, topic, topicId, { allowInactive = false } = {}) {
+  if (!trainingId) return "Pilih jenis training untuk jenis ini dulu";
+  if (topicId === null || topicId === undefined || topicId === "") return "Topik wajib dipilih";
+  if (!topic || topic.training_id !== trainingId || (!topic.is_active && !allowInactive)) {
+    return "Topik tidak valid untuk jenis training ini";
+  }
   return null;
 }

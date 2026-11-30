@@ -1,3 +1,4 @@
+import fs from "fs";
 import { academyPool, safeAcademyQuery, safeMyWaschenQuery, safeQuery } from "../../db/pool.js";
 import { buildParticipantAnswers } from "./utils/academyAnswers.js";
 import { toMysqlDatetime, validateBatchPayload } from "./utils/academyBatch.js";
@@ -144,9 +145,10 @@ async function recalcTestScores(conn, participantId) {
 export const getBatchOptions = async (_req, res) => {
   try {
     const [trainings] = await safeAcademyQuery(
-      `SELECT t.id, t.name,
+      `SELECT t.id, t.name, m.name AS master_name,
               (SELECT v.id FROM mst_training_version v WHERE v.training_id = t.id ORDER BY v.version_no DESC LIMIT 1) AS version_id
-       FROM mst_training t WHERE t.is_active = 1 ORDER BY t.name`
+       FROM mst_training t JOIN mst_training_master m ON m.id = t.master_id
+       WHERE t.is_active = 1 AND m.is_active = 1 ORDER BY m.name, t.name`
     );
     for (const training of trainings) {
       training.topics = await getTopicReadiness(safeAcademyQuery, training.id, training.version_id);
@@ -208,18 +210,22 @@ export const getRequestPrefill = async (req, res) => {
 
 // ─── Batch ─────────────────────────────────────────────────────────────────
 
-export const getBatches = async (_req, res) => {
+export const getBatches = async (req, res) => {
   try {
+    const trainingId = Number(req.query.training_id);
     const [rows] = await safeAcademyQuery(
-      `SELECT b.id, b.source, b.request_code, b.start_at, b.status, b.start_at <= NOW() AS started,
-              t.name AS training_name, v.version_no, sp.name AS position_name,
+      `SELECT b.id, b.training_id, b.batch_no, b.source, b.request_code, b.start_at, b.status, b.start_at <= NOW() AS started,
+              t.name AS training_name, m.name AS master_name, v.version_no, sp.name AS position_name,
               (SELECT COUNT(*) FROM tr_participant p WHERE p.batch_id = b.id) AS participant_count,
               (SELECT COUNT(*) FROM tr_participant p WHERE p.batch_id = b.id AND p.final_score IS NOT NULL) AS scored_count
        FROM tr_training_batch b
        JOIN mst_training t ON t.id = b.training_id
+       JOIN mst_training_master m ON m.id = t.master_id
        JOIN mst_training_version v ON v.id = b.version_id
        LEFT JOIN mst_sm_position sp ON sp.id = b.sm_position_id
-       ORDER BY b.start_at DESC`
+       ${trainingId ? "WHERE b.training_id = ?" : ""}
+       ORDER BY ${trainingId ? "b.batch_no ASC" : "b.start_at DESC"}`,
+      trainingId ? [trainingId] : []
     );
     res.json({ data: rows });
   } catch (err) {
@@ -231,10 +237,11 @@ export const getBatches = async (_req, res) => {
 export const getBatchById = async (req, res) => {
   try {
     const [[batch]] = await safeAcademyQuery(
-      `SELECT b.*, b.start_at <= NOW() AS started, t.name AS training_name,
+      `SELECT b.*, b.start_at <= NOW() AS started, t.name AS training_name, m.name AS master_name,
               v.version_no, v.pass_score, v.pass_with_fix_score, sp.name AS position_name
        FROM tr_training_batch b
        JOIN mst_training t ON t.id = b.training_id
+       JOIN mst_training_master m ON m.id = t.master_id
        JOIN mst_training_version v ON v.id = b.version_id
        LEFT JOIN mst_sm_position sp ON sp.id = b.sm_position_id
        WHERE b.id = ?`,
@@ -243,6 +250,10 @@ export const getBatchById = async (req, res) => {
     if (!batch) return res.status(404).json({ message: "Batch tidak ditemukan" });
 
     const [mentors] = await safeAcademyQuery(`SELECT employee_id, vendor_name FROM tr_batch_mentor WHERE batch_id = ?`, [batch.id]);
+    const [photos] = await safeAcademyQuery(
+      `SELECT id, file_name, file_path FROM tr_batch_photo WHERE batch_id = ? AND is_active = 1 ORDER BY id DESC`,
+      [batch.id]
+    );
     const [participants] = await safeAcademyQuery(
       `SELECT p.id, p.employee_id, p.outlet_id, p.role, p.status, p.pre_score, p.post_score, p.practice_score,
               p.attitude_score, p.mentor_score, p.feedback_score, p.final_score, p.result_status,
@@ -273,6 +284,7 @@ export const getBatchById = async (req, res) => {
       data: {
         ...batch,
         started: Boolean(batch.started),
+        photos,
         mentors: mentors.map((m) => ({ ...m, full_name: m.employee_id ? nameById.get(m.employee_id) : null })),
         participants: participants.map((p) => ({
           ...p,
@@ -391,11 +403,17 @@ export const createBatch = async (req, res) => {
       return res.status(400).json({ message: prepared.error ?? "Training sudah nonaktif" });
     }
 
+    // Baris mst_training sudah terkunci oleh prepareBatch, jadi dua batch serentak tidak bisa mendapat nomor yang sama.
+    const [[{ nextNo }]] = await conn.query(
+      `SELECT COALESCE(MAX(batch_no), 0) + 1 AS nextNo FROM tr_training_batch WHERE training_id = ?`,
+      [req.body.training_id]
+    );
     const [batch] = await conn.query(
-      `INSERT INTO tr_training_batch (training_id, version_id, source, request_id, request_code, sm_position_id, start_at, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO tr_training_batch (training_id, batch_no, version_id, source, request_id, request_code, sm_position_id, start_at, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         req.body.training_id,
+        nextNo,
         prepared.versionId,
         body.source,
         body.source === "REQUEST" ? body.request_id : null,
@@ -488,6 +506,44 @@ export const updateBatch = async (req, res) => {
     res.status(500).json({ message: "Gagal memperbarui batch" });
   } finally {
     conn.release();
+  }
+};
+
+// shortcut: file tetap di disk setelah foto dihapus (seperti materi), bersihkan manual bila ruang disk jadi masalah.
+const dropUploadedFile = (file) => file && fs.unlink(file.path, () => {});
+
+export const uploadBatchPhoto = async (req, res) => {
+  if (!req.file) return res.status(400).json({ message: "Foto wajib dipilih" });
+
+  try {
+    const [[batch]] = await safeAcademyQuery(`SELECT id, status FROM tr_training_batch WHERE id = ?`, [req.params.id]);
+    if (!batch || batch.status === "CANCELLED") {
+      dropUploadedFile(req.file);
+      return batch
+        ? res.status(400).json({ message: "Batch sudah dibatalkan" })
+        : res.status(404).json({ message: "Batch tidak ditemukan" });
+    }
+
+    const [result] = await safeAcademyQuery(
+      `INSERT INTO tr_batch_photo (batch_id, file_name, file_path, created_by) VALUES (?, ?, ?, ?)`,
+      [batch.id, req.file.originalname, `academy_batch_photo/${req.file.filename}`, req.session.employeeId]
+    );
+    res.status(201).json({ id: result.insertId });
+  } catch (err) {
+    dropUploadedFile(req.file);
+    console.error("uploadBatchPhoto error:", err);
+    res.status(500).json({ message: "Gagal menyimpan foto" });
+  }
+};
+
+export const deleteBatchPhoto = async (req, res) => {
+  try {
+    const [result] = await safeAcademyQuery(`UPDATE tr_batch_photo SET is_active = 0 WHERE id = ? AND is_active = 1`, [req.params.photoId]);
+    if (!result.affectedRows) return res.status(404).json({ message: "Foto tidak ditemukan" });
+    res.json({ message: "Foto dihapus" });
+  } catch (err) {
+    console.error("deleteBatchPhoto error:", err);
+    res.status(500).json({ message: "Gagal menghapus foto" });
   }
 };
 

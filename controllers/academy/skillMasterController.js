@@ -1,5 +1,6 @@
 import { academyPool, safeAcademyQuery, safeMyWaschenQuery, safeQuery } from "../../db/pool.js";
 import { validateSkillStructure } from "./utils/academySkill.js";
+import { validateLoAssignment } from "./utils/academyLo.js";
 
 import { mstOutlet } from "../../utils/outletSource.js";
 const LO_COMPANY_ID = 1;
@@ -37,7 +38,7 @@ export const getPositions = async (_req, res) => {
       `SELECT id, name, role_key, is_active FROM mst_sm_position ORDER BY is_active DESC, sort_order, name`
     );
     const [categories] = await safeAcademyQuery(
-      `SELECT id, position_id, name, weight FROM mst_sm_category WHERE is_active = 1 ORDER BY sort_order, id`
+      `SELECT id, position_id, kind, topic_id, sikap_criterion_id, name, weight FROM mst_sm_category WHERE is_active = 1 ORDER BY sort_order, id`
     );
     const [indicators] = await safeAcademyQuery(
       `SELECT id, category_id, name FROM mst_sm_indicator WHERE is_active = 1 ORDER BY sort_order, id`
@@ -54,6 +55,27 @@ export const getPositions = async (_req, res) => {
   } catch (err) {
     console.error("getPositions error:", err);
     res.status(500).json({ message: "Gagal memuat posisi" });
+  }
+};
+
+/** Pilihan kategori: topik (Master Topik, per master dan jenis) dan kriteria sikap (Master Sikap). Yang nonaktif ikut dikirim agar kategori lama tetap terbaca. */
+export const getSkillSources = async (_req, res) => {
+  try {
+    const [topics] = await safeAcademyQuery(
+      `SELECT tp.id, tp.name, tp.is_active, t.name AS jenis_name, m.name AS master_name
+       FROM mst_training_topic tp
+       JOIN mst_training t ON t.id = tp.training_id
+       JOIN mst_training_master m ON m.id = t.master_id
+       ORDER BY m.name, t.name, tp.is_active DESC, tp.name`
+    );
+    const [criteria] = await safeAcademyQuery(`SELECT id, name, is_active FROM mst_sikap_criterion ORDER BY is_active DESC, id`);
+    res.json({
+      topics: topics.map((t) => ({ ...t, is_active: Boolean(t.is_active) })),
+      criteria: criteria.map((c) => ({ ...c, is_active: Boolean(c.is_active) })),
+    });
+  } catch (err) {
+    console.error("getSkillSources error:", err);
+    res.status(500).json({ message: "Gagal memuat pilihan kategori" });
   }
 };
 
@@ -145,9 +167,31 @@ async function saveIndicators(conn, categoryId, indicators, userId) {
 }
 
 export const saveStructure = async (req, res) => {
-  const categories = req.body.categories ?? [];
-  const validationError = validateSkillStructure(categories);
-  if (validationError) return res.status(400).json({ message: validationError });
+  const requested = req.body.categories ?? [];
+
+  let categories;
+  try {
+    const [topics] = await safeAcademyQuery(`SELECT id, name FROM mst_training_topic`);
+    const [criteria] = await safeAcademyQuery(`SELECT id, name FROM mst_sikap_criterion`);
+    const validationError = validateSkillStructure(requested, {
+      topicIds: topics.map((t) => t.id),
+      criterionIds: criteria.map((c) => c.id),
+    });
+    if (validationError) return res.status(400).json({ message: validationError });
+
+    // Nama kategori disalin dari master saat disimpan, bukan dari kiriman klien.
+    const topicName = new Map(topics.map((t) => [t.id, t.name]));
+    const criterionName = new Map(criteria.map((c) => [c.id, c.name]));
+    categories = requested.map((c) => ({
+      ...c,
+      topic_id: c.kind === "TOPIK" ? Number(c.topic_id) : null,
+      sikap_criterion_id: c.kind === "SIKAP" ? Number(c.sikap_criterion_id) : null,
+      name: c.kind === "TOPIK" ? topicName.get(Number(c.topic_id)) : criterionName.get(Number(c.sikap_criterion_id)),
+    }));
+  } catch (err) {
+    console.error("saveStructure sources error:", err);
+    return res.status(500).json({ message: "Gagal menyimpan skill matrix" });
+  }
 
   const conn = await academyPool.getConnection();
   const abort = async (status, message) => {
@@ -183,13 +227,14 @@ export const saveStructure = async (req, res) => {
       if (categoryId) {
         if (!currentIds.has(categoryId)) return await abort(400, "Kategori tidak termasuk posisi ini");
         await conn.query(
-          `UPDATE mst_sm_category SET name = ?, weight = ?, sort_order = ? WHERE id = ?`,
-          [category.name.trim(), category.weight, order, categoryId]
+          `UPDATE mst_sm_category SET kind = ?, topic_id = ?, sikap_criterion_id = ?, name = ?, weight = ?, sort_order = ? WHERE id = ?`,
+          [category.kind, category.topic_id, category.sikap_criterion_id, category.name, category.weight, order, categoryId]
         );
       } else {
         const [inserted] = await conn.query(
-          `INSERT INTO mst_sm_category (position_id, name, weight, sort_order, created_by) VALUES (?, ?, ?, ?, ?)`,
-          [positionId, category.name.trim(), category.weight, order, userId]
+          `INSERT INTO mst_sm_category (position_id, kind, topic_id, sikap_criterion_id, name, weight, sort_order, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [positionId, category.kind, category.topic_id, category.sikap_criterion_id, category.name, category.weight, order, userId]
         );
         categoryId = inserted.insertId;
       }
@@ -258,8 +303,9 @@ export const getLoAssignments = async (_req, res) => {
 };
 
 export const createLoAssignment = async (req, res) => {
-  const { employee_id, outlet_id } = req.body;
-  if (!employee_id || !outlet_id) return res.status(400).json({ message: "Karyawan dan cabang wajib dipilih" });
+  const { employee_id, outlet_ids } = req.body;
+  const invalid = validateLoAssignment(req.body);
+  if (invalid) return res.status(400).json({ message: invalid });
 
   try {
     const [employees] = await safeQuery(
@@ -269,15 +315,15 @@ export const createLoAssignment = async (req, res) => {
     );
     if (!employees.length) return res.status(400).json({ message: "LO harus karyawan aktif PT Waschen Alora Indonesia" });
 
-    const [outlets] = await safeQuery(`SELECT id FROM ${mstOutlet()} WHERE id = ? LIMIT 1`, [outlet_id]);
-    if (!outlets.length) return res.status(400).json({ message: "Cabang tidak ditemukan" });
+    const [outlets] = await safeQuery(`SELECT id FROM ${mstOutlet()} WHERE id IN (?)`, [outlet_ids]);
+    if (outlets.length !== outlet_ids.length) return res.status(400).json({ message: "Ada cabang yang tidak ditemukan" });
 
     await safeAcademyQuery(
-      `INSERT INTO mst_lo_assignment (employee_id, outlet_id, created_by) VALUES (?, ?, ?)
+      `INSERT INTO mst_lo_assignment (employee_id, outlet_id, created_by) VALUES ?
        ON DUPLICATE KEY UPDATE is_active = 1`,
-      [employee_id, outlet_id, req.session.employeeId]
+      [outlet_ids.map((outletId) => [employee_id, outletId, req.session.employeeId])]
     );
-    res.status(201).json({ message: "LO ditugaskan" });
+    res.status(201).json({ message: `LO ditugaskan di ${outlet_ids.length} cabang` });
   } catch (err) {
     console.error("createLoAssignment error:", err);
     res.status(500).json({ message: "Gagal menugaskan LO" });

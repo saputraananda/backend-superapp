@@ -586,6 +586,31 @@ export const uploadAcademyMaterial = multer({
 });
 
 // =========================
+// Upload Foto Batch Training Alora Academy (gambar, 10 MB)
+// =========================
+const ACADEMY_BATCH_PHOTO_DIR = path.join(BASE_DIR, "academy_batch_photo");
+if (!fs.existsSync(ACADEMY_BATCH_PHOTO_DIR)) fs.mkdirSync(ACADEMY_BATCH_PHOTO_DIR, { recursive: true });
+
+const academyBatchPhotoStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => cb(null, ACADEMY_BATCH_PHOTO_DIR),
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname);
+    const baseName = path
+      .basename(file.originalname, ext)
+      .replace(/[^a-zA-Z0-9_\-]/g, "_")
+      .slice(0, 60);
+    const unique = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    cb(null, `${baseName}_${unique}${ext}`);
+  },
+});
+
+export const uploadAcademyBatchPhoto = multer({
+  storage: academyBatchPhotoStorage,
+  fileFilter: imageFilter,
+  limits: { fileSize: 10 * 1024 * 1024 },
+});
+
+// =========================
 // Upload IKM Payslip
 // =========================
 // Pakai BASE_DIR yang sudah otomatis menyesuaikan dev/prod via UPLOAD_BASE_DIR
