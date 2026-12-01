@@ -112,41 +112,84 @@ function currentCutoffRange(now = new Date()) {
   return { dateFrom: toDateInput(fromDate), dateTo: toDateInput(toDate) };
 }
 
+/**
+ * Saldo laci petty cash — SAMA dengan POS (my-waschen-new/api/utils/pettyDrawer.js):
+ * - Masuk (Disetujui) selalu menambah laci; Keluar Petty Cash dihitung sejak Pengajuan; Central Cash tidak.
+ * - Mutasi shift = transaksi dengan TANGGAL di rentang shift (bukan shift_id), jadi input tanggal
+ *   mundur tidak memotong laci shift yang sedang buka.
+ * - Saldo boleh minus. Closing lama memaksa minus jadi 0: bila modal shift = carry 0 dari closing
+ *   sebelumnya dan hitungan sistem shift sebelumnya minus, angka minus itu yang dipakai.
+ */
+const PETTY_ROW_SQL = "(type = 'Masuk' OR COALESCE(is_petty_cash, 1) = 1)";
+
+async function sumPettyWindow(outletId, from, to = null) {
+  const params = [outletId, from];
+  let range = "transaction_date >= ?";
+  if (to) {
+    range += " AND transaction_date < ?";
+    params.push(to);
+  }
+  const [rows] = await safeMyWaschenQuery(
+    `SELECT
+       COALESCE(SUM(CASE WHEN type = 'Masuk' AND status = 'Disetujui' THEN amount ELSE 0 END), 0) AS masuk,
+       COALESCE(SUM(CASE WHEN type = 'Keluar' AND status IN ('Disetujui', 'Pengajuan') THEN amount ELSE 0 END), 0) AS keluar
+     FROM tr_petty_cash
+     WHERE outlet_id = ? AND ${PETTY_ROW_SQL} AND ${range}`,
+    params
+  );
+  return { masuk: num(rows[0]?.masuk), keluar: num(rows[0]?.keluar) };
+}
+
+async function getEffectiveOpening(shift, outletId) {
+  const initial = num(shift.initial_petty_cash);
+  if (num(shift.previous_petty_cash) !== initial || initial !== 0) return initial;
+  const [prevRows] = await safeMyWaschenQuery(
+    `SELECT id, opened_at, initial_petty_cash, actual_petty_cash
+     FROM tr_cashier_shift
+     WHERE outlet_id = ? AND status = 'Closed' AND opened_at < ?
+     ORDER BY opened_at DESC, id DESC LIMIT 1`,
+    [outletId, shift.opened_at]
+  );
+  const prev = prevRows[0];
+  if (!prev || num(prev.actual_petty_cash) !== 0) return initial;
+  const m = await sumPettyWindow(outletId, prev.opened_at, shift.opened_at);
+  const prevEnding = num(prev.initial_petty_cash) + m.masuk - m.keluar;
+  return prevEnding < 0 ? prevEnding : initial;
+}
+
 async function getOutletPettyBalance(outletId) {
   const [shiftRows] = await safeMyWaschenQuery(
-    `SELECT id, initial_petty_cash
+    `SELECT id, opened_at, initial_petty_cash, previous_petty_cash
      FROM tr_cashier_shift
      WHERE outlet_id = ? AND status = 'Open'
      ORDER BY id DESC LIMIT 1`,
     [outletId]
   );
-  const hasOpenShift = shiftRows.length > 0;
-  const initialPettyCash = hasOpenShift ? num(shiftRows[0].initial_petty_cash) : 0;
-  // Hanya mutasi shift yang sedang buka (modal awal sudah membawa sisa shift sebelumnya). Sama dengan POS.
-  const shiftScope = hasOpenShift ? "shift_id = ?" : "shift_id IS NULL";
-  const shiftParams = hasOpenShift ? [shiftRows[0].id] : [];
+  const shift = shiftRows[0] || null;
 
-  // Uang tunai di laci: Masuk dihitung setelah disetujui; Keluar dihitung sejak Pengajuan
-  // (uang sudah keluar dari laci). Ditolak tidak dihitung → saldo otomatis kembali. Sama dengan POS.
-  const [moves] = await safeMyWaschenQuery(
-    `SELECT
-       COALESCE(SUM(CASE WHEN type = 'Masuk' AND status = 'Disetujui' THEN amount ELSE 0 END), 0) AS masuk,
-       COALESCE(SUM(CASE WHEN type = 'Keluar' AND status IN ('Disetujui', 'Pengajuan') THEN amount ELSE 0 END), 0) AS keluar
-     FROM tr_petty_cash
-     WHERE outlet_id = ? AND status IN ('Disetujui', 'Pengajuan')
-       -- Kas Masuk selalu menambah kas laci (Petty / Central Cash = asal uang);
-       -- Kas Keluar Central Cash tidak memakai kas laci. Sama dengan POS.
-       AND (type = 'Masuk' OR COALESCE(is_petty_cash, 1) = 1)
-       AND ${shiftScope}`,
-    [outletId, ...shiftParams]
-  );
+  if (!shift) {
+    // Outlet tanpa shift terbuka: mutasi tanpa shift (perilaku lama)
+    const [moves] = await safeMyWaschenQuery(
+      `SELECT
+         COALESCE(SUM(CASE WHEN type = 'Masuk' AND status = 'Disetujui' THEN amount ELSE 0 END), 0) AS masuk,
+         COALESCE(SUM(CASE WHEN type = 'Keluar' AND status IN ('Disetujui', 'Pengajuan') THEN amount ELSE 0 END), 0) AS keluar
+       FROM tr_petty_cash
+       WHERE outlet_id = ? AND ${PETTY_ROW_SQL} AND shift_id IS NULL`,
+      [outletId]
+    );
+    return {
+      currentBalance: num(moves[0]?.masuk) - num(moves[0]?.keluar),
+      initialPettyCash: 0,
+      hasOpenShift: false,
+    };
+  }
 
-  const masuk = num(moves[0]?.masuk);
-  const keluar = num(moves[0]?.keluar);
+  const initialPettyCash = await getEffectiveOpening(shift, outletId);
+  const m = await sumPettyWindow(outletId, shift.opened_at);
   return {
-    currentBalance: initialPettyCash + masuk - keluar,
+    currentBalance: initialPettyCash + m.masuk - m.keluar,
     initialPettyCash,
-    hasOpenShift,
+    hasOpenShift: true,
   };
 }
 
