@@ -447,7 +447,7 @@ export const rejectPettyCash = async (req, res) => {
   }
 };
 
-/** DELETE /waschen/petty-cash/:id — hapus pengajuan yang masih menunggu */
+/** DELETE /waschen/petty-cash/:id — hapus pengajuan (semua status; yang sudah disetujui = gajadi, saldo ikut dihitung ulang) */
 export const deletePettyCash = async (req, res) => {
   try {
     const { id } = req.params;
@@ -455,15 +455,8 @@ export const deletePettyCash = async (req, res) => {
     if (!rows.length) {
       return res.status(404).json({ success: false, message: "Pengajuan petty cash tidak ditemukan" });
     }
-    if (rows[0].status !== "Pengajuan") {
-      return res.status(400).json({
-        success: false,
-        message: `Status sudah ${rows[0].status} — hanya pengajuan menunggu yang bisa dihapus`,
-      });
-    }
-
     await safeMyWaschenQuery("DELETE FROM tr_petty_cash WHERE id = ?", [id]);
-    notifyPosPettyCashUpdated({ outletId: rows[0].outlet_id });
+    notifyPosPettyCashUpdated({ id: Number(id), outletId: rows[0].outlet_id });
     res.json({ success: true, message: "Pengajuan petty cash dihapus" });
   } catch (err) {
     console.error("deletePettyCash error:", err);
