@@ -2,6 +2,7 @@ import fs from "fs";
 import { commercialLinenIds, syncKomersilChild, deleteKomersilChild } from "./komersilSync.js";
 import path from "path";
 import { safeIKMQuery, safeQuery } from "../../../db/pool.js";
+import { attachDraftFlags, getKurangKirimDraft } from "./kurangKirimDraft.js";
 
 function toISODateString(v) {
   return /^\d{4}-\d{2}-\d{2}$/.test(v || "") ? v : null;
@@ -152,6 +153,7 @@ export const getLinenTransactions = async (req, res) => {
     `;
 
     const [rows] = await safeIKMQuery(fetchSql, [...selectParams, lm, offset]);
+    await attachDraftFlags(rows, "linen");
 
     rows.forEach(r => { r.kg_total = computeKgTotal(r); });
 
@@ -431,6 +433,7 @@ export const getLinenTransactionById = async (req, res) => {
         }),
         auditLogs: enrichedLogs,
         kurangKirimDeliveries: enrichedDeliveries,
+        kurangKirimDraft: await getKurangKirimDraft(id, "linen"),
         unitSign
       }
     });
