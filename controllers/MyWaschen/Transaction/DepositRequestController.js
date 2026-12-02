@@ -1,4 +1,5 @@
 import { myWaschenPool, safeMyWaschenQuery, safeQuery } from "../../../db/pool.js";
+import { insertDepositMutation, walletFromCategory, getWalletBalances } from "../utils/wallet.js";
 
 /**
  * Deposit Kompensasi / Partnership (keputusan user 2026-12-02):
@@ -157,12 +158,19 @@ async function approveInTx(conn, requestId, reviewer) {
   const notes = `Deposit ${r.category} — ${String(r.reason || "").slice(0, 300)}${refs.length ? ` | Nota: ${refs.map((x) => x.order_no).join(", ")}` : ""} | bukan penjualan, tidak bisa dicairkan`;
 
   await conn.query("UPDATE mst_customer SET deposit_balance = ?, updated_at = NOW() WHERE id = ?", [after, cust.id]);
-  const [dep] = await conn.query(
-    `INSERT INTO tr_customer_deposit
-       (customer_id, order_id, outlet_id, cashier_employee_id, type, amount, balance_before, balance_after, payment_method, notes)
-     VALUES (?, NULL, ?, ?, 'Bonus', ?, ?, ?, ?, ?)`,
-    [cust.id, r.outlet_id, r.requested_by_employee_id, amount, before, after, r.category, notes.slice(0, 2000)]
-  );
+  // Saldo masuk ke kategorinya sendiri (Kompensasi / Partnership / KOL) → dibayar lewat "Potong Saldo {kategori}"
+  const dep = await insertDepositMutation(conn, {
+    customer_id: cust.id,
+    order_id: null,
+    outlet_id: r.outlet_id,
+    cashier_employee_id: r.requested_by_employee_id,
+    type: "Bonus",
+    amount,
+    balance_before: before,
+    balance_after: after,
+    payment_method: r.category,
+    notes: notes.slice(0, 2000),
+  }, walletFromCategory(r.category));
   await conn.query(
     `UPDATE tr_deposit_request
      SET status = 'Disetujui', reviewed_by_user_id = ?, reviewed_by_name = ?, reviewed_at = NOW(), deposit_id = ?
@@ -313,10 +321,13 @@ export const getDepositCustomers = async (req, res) => {
        GROUP BY category ORDER BY amount DESC`
     );
     const [[pending]] = await safeMyWaschenQuery("SELECT COUNT(*) AS n FROM tr_deposit_request WHERE status = 'Pengajuan'");
+    // Saldo per kategori (Member / Deposit / Kompensasi / Partnership / KOL)
+    const wallets = await getWalletBalances(myWaschenPool, rows.map((r) => r.id));
     res.json({
       success: true,
       data: rows.map((r) => ({
         ...r,
+        wallet_balances: wallets.get(Number(r.id)) || null,
         deposit_balance: num(r.deposit_balance),
         total_in: num(r.total_in),
         // Pemakaian saldo lama di Smartlink tidak tercatat per transaksi → terpakai = masuk − saldo

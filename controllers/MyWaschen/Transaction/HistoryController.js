@@ -1,6 +1,7 @@
 import { safeMyWaschenQuery, safeQuery, myWaschenPool } from "../../../db/pool.js";
 import { buildProduksiPhotoUrl } from "../HRIS/hrisAssetHelpers.js";
 import { attachQueueNo } from "../utils/queueNo.js";
+import { insertDepositMutation, walletFromMethod } from "../utils/wallet.js";
 import { getMemberNotaInfo } from "../utils/memberNota.js";
 import { loadItemPhotos } from "../utils/itemPhotos.js";
 import { fetchSmartlinkWorkLog, groupSmartlinkWork, isSmartlinkTransaction, smartlinkEmployeeIds } from "../utils/smartlinkWorkLog.js";
@@ -1052,7 +1053,7 @@ export const getRefundRequests = async (req, res) => {
 
 async function loadPendingRefund(conn, refundId) {
   const [rows] = await conn.query(
-    `SELECT rf.*, t.order_no, t.customer_id, t.outlet_id, t.payment_status
+    `SELECT rf.*, t.order_no, t.customer_id, t.outlet_id, t.payment_status, t.payment_method AS order_payment_method
      FROM tr_transaction_refund rf
      JOIN tr_transaction t ON t.id = rf.transaction_id
      WHERE rf.id = ?
@@ -1116,21 +1117,19 @@ export const approveRefundRequest = async (req, res) => {
         "UPDATE mst_customer SET deposit_balance = ?, updated_at = NOW() WHERE id = ?",
         [balanceAfter, refund.customer_id]
       );
-      const [mut] = await conn.query(
-        `INSERT INTO tr_customer_deposit
-         (customer_id, order_id, outlet_id, cashier_employee_id, type, amount, balance_before, balance_after, payment_method, notes)
-         VALUES (?, ?, ?, ?, 'Refund', ?, ?, ?, 'Refund Nota', ?)`,
-        [
-          refund.customer_id,
-          refund.transaction_id,
-          refund.outlet_id || null,
-          employee.employee_id,
-          amount,
-          balanceBefore,
-          balanceAfter,
-          `Refund nota ${refund.order_no} jadi deposit (disetujui ${employee.full_name})`,
-        ]
-      );
+      // Bayar pakai Potong Saldo X → kembali ke saldo X; bayar uang → masuk Saldo Deposit
+      const mut = await insertDepositMutation(conn, {
+        customer_id: refund.customer_id,
+        order_id: refund.transaction_id,
+        outlet_id: refund.outlet_id || null,
+        cashier_employee_id: employee.employee_id,
+        type: "Refund",
+        amount,
+        balance_before: balanceBefore,
+        balance_after: balanceAfter,
+        payment_method: "Refund Nota",
+        notes: `Refund nota ${refund.order_no} jadi deposit (disetujui ${employee.full_name})`,
+      }, walletFromMethod(refund.order_payment_method) || "Deposit");
       depositMutationId = mut.insertId;
     }
 
