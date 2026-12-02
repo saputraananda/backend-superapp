@@ -49,6 +49,9 @@ function mapPettyCashRow(row, empMap = {}) {
     category: row.category,
     isPettyCash: parseIsPettyCash(row.is_petty_cash, 1) === 1,
     amount: num(row.amount),
+    // Uang Keluar: qty × harga satuan = amount (data lama / Uang Masuk: qty 1)
+    qty: row.qty != null ? num(row.qty, 1) : 1,
+    unitPrice: row.unit_price != null ? num(row.unit_price) : num(row.amount),
     balanceBefore: num(row.balance_before),
     balanceAfter: num(row.balance_after),
     description: row.description,
@@ -363,7 +366,25 @@ export const updatePettyCash = async (req, res) => {
 
     const type = String(req.body?.type || row.type).trim();
     const category = String(req.body?.category || row.category).trim();
-    const amount = num(req.body?.amount, NaN);
+    // Uang Keluar: total = qty × harga satuan (qty boleh koma). Uang Masuk: nominal saja (qty 1).
+    let amount = num(req.body?.amount, NaN);
+    let qty = 1;
+    let unitPrice = null;
+    const hasUnit = req.body?.unitPrice !== undefined && req.body?.unitPrice !== null && String(req.body.unitPrice) !== "";
+    const bodyType = String(req.body?.type || row.type).trim();
+    if (bodyType === "Keluar" && hasUnit) {
+      qty = Math.round(Number(String(req.body?.qty ?? 1).replace(",", ".")) * 100) / 100;
+      unitPrice = num(req.body.unitPrice, NaN);
+      if (!Number.isFinite(qty) || qty <= 0) {
+        return res.status(400).json({ success: false, message: "Qty harus lebih dari 0" });
+      }
+      if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
+        return res.status(400).json({ success: false, message: "Harga satuan wajib angka > 0" });
+      }
+      amount = Math.round(qty * unitPrice);
+    } else if (Number.isFinite(amount)) {
+      unitPrice = amount;
+    }
     const description =
       req.body?.description !== undefined
         ? String(req.body.description || "").trim() || null
@@ -399,10 +420,12 @@ export const updatePettyCash = async (req, res) => {
            category = ?,
            is_petty_cash = ?,
            amount = ?,
+           qty = ?,
+           unit_price = ?,
            description = ?,
            updated_at = NOW()
        WHERE id = ?`,
-      [outletId, type, category, isPettyCash, amount, description, id]
+      [outletId, type, category, isPettyCash, amount, qty, unitPrice, description, id]
     );
 
     notifyPosPettyCashUpdated({ id, outletId });
