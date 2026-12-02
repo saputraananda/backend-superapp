@@ -258,7 +258,15 @@ export const getCustomerTransactions = async (req, res) => {
       `SELECT t.id, t.order_no, t.order_date, t.grand_total, t.paid_amount, t.payment_status, t.payment_method,
               t.cashier_employee_id, t.settled_by_employee_id,
               t.work_status, t.settled_at, t.paid_at, t.is_delete_requested, t.source,
-              o.name AS outlet_name
+              o.name AS outlet_name,
+              -- Pelunas cadangan bila settled_by kosong: kasir di log pembayaran Lunas/Pelunasan terakhir
+              (SELECT l.cashier_employee_id FROM tr_payment_log l
+                WHERE l.transaction_id = t.id AND l.log_type IN ('Lunas', 'Pelunasan') AND l.cashier_employee_id IS NOT NULL
+                ORDER BY l.id DESC LIMIT 1) AS last_payer_id,
+              -- Lunas langsung saat nota dibuat → yang melunasi = pembuat nota
+              EXISTS (SELECT 1 FROM tr_payment_log l2
+                WHERE l2.transaction_id = t.id AND l2.log_type = 'Lunas'
+                  AND l2.created_at <= DATE_ADD(t.created_at, INTERVAL 2 MINUTE)) AS paid_at_create
        FROM tr_transaction t
        LEFT JOIN mst_outlet o ON o.id = t.outlet_id
        WHERE t.customer_id = ?
@@ -271,6 +279,11 @@ export const getCustomerTransactions = async (req, res) => {
       [id]
     );
     // Nama kasir pembuat & pelunas (kata pertama saja), best-effort dari DB utama.
+    rows.forEach((r) => {
+      if (!r.settled_by_employee_id && r.payment_status === "Lunas") {
+        r.settled_by_employee_id = r.last_payer_id || (Number(r.paid_at_create) === 1 ? r.cashier_employee_id : null);
+      }
+    });
     const empIds = [...new Set(rows.flatMap((r) => [r.cashier_employee_id, r.settled_by_employee_id]).filter(Boolean))];
     let empMap = {};
     if (empIds.length) {
@@ -284,7 +297,7 @@ export const getCustomerTransactions = async (req, res) => {
         console.error("getCustomerTransactions employee names:", e.message);
       }
     }
-    const data = rows.map(({ cashier_employee_id, settled_by_employee_id, ...r }) => ({
+    const data = rows.map(({ cashier_employee_id, settled_by_employee_id, last_payer_id, paid_at_create, ...r }) => ({
       ...r,
       created_by_name: empMap[cashier_employee_id] || null,
       settled_by_name: empMap[settled_by_employee_id] || null,
