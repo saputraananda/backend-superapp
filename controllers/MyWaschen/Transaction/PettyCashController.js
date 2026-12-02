@@ -58,6 +58,7 @@ function mapPettyCashRow(row, empMap = {}) {
     approvedByEmployeeId: row.approved_by_employee_id,
     approvedByName: row.approved_by_employee_id ? empMap[row.approved_by_employee_id] || null : null,
     approvedAt: row.approved_at,
+    approvalNotes: row.approval_notes || null,
     rejectedReason: row.rejected_reason,
     transactionDate: row.transaction_date,
     createdAt: row.created_at,
@@ -418,6 +419,8 @@ export const approvePettyCash = async (req, res) => {
   try {
     const { id } = req.params;
     const employeeId = Number(req.body?.employeeId);
+    // Catatan persetujuan: opsional
+    const approvalNotes = String(req.body?.approvalNotes || "").trim().slice(0, 255) || null;
 
     await assertEmployee(employeeId);
 
@@ -435,10 +438,11 @@ export const approvePettyCash = async (req, res) => {
        SET status = 'Disetujui',
            approved_by_employee_id = ?,
            approved_at = NOW(),
+           approval_notes = ?,
            rejected_reason = NULL,
            updated_at = NOW()
        WHERE id = ?`,
-      [employeeId, id]
+      [employeeId, approvalNotes, id]
     );
 
     notifyPosPettyCashUpdated({ id, outletId: row.outlet_id });
@@ -477,9 +481,10 @@ export const rejectPettyCash = async (req, res) => {
            approved_by_employee_id = ?,
            approved_at = NOW(),
            rejected_reason = ?,
+           approval_notes = NULL,
            updated_at = NOW()
        WHERE id = ?`,
-      [employeeId, rejectedReason, id]
+      [employeeId, rejectedReason.slice(0, 255), id]
     );
 
     notifyPosPettyCashUpdated({ id, outletId: row.outlet_id });
@@ -494,15 +499,84 @@ export const rejectPettyCash = async (req, res) => {
 export const deletePettyCash = async (req, res) => {
   try {
     const { id } = req.params;
+    const reason = String(req.body?.reason || req.query?.reason || "").trim();
+    if (!reason) {
+      return res.status(400).json({ success: false, message: "Alasan penghapusan wajib diisi" });
+    }
     const [rows] = await safeMyWaschenQuery("SELECT * FROM tr_petty_cash WHERE id = ? LIMIT 1", [id]);
     if (!rows.length) {
       return res.status(404).json({ success: false, message: "Pengajuan petty cash tidak ditemukan" });
     }
+    const row = rows[0];
+
+    // Penghapus = akun Alora SuperApp yang sedang login
+    const userId = Number(req.session?.userId) || null;
+    let userName = null;
+    if (userId) {
+      const [u] = await safeQuery("SELECT name FROM users WHERE id = ? LIMIT 1", [userId]);
+      userName = u[0]?.name || null;
+    }
+
+    // Catat dulu (salinan lengkap baris), baru hapus. Hapus yang sudah Disetujui = saldo dihitung ulang.
+    await safeMyWaschenQuery(
+      `INSERT INTO tr_petty_cash_delete_log
+         (petty_cash_id, outlet_id, type, is_petty_cash, category, amount, status_before,
+          transaction_date, reason, deleted_by_user_id, deleted_by_name, snapshot)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [row.id, row.outlet_id, row.type, row.is_petty_cash ?? 1, row.category, row.amount, row.status,
+        row.transaction_date, reason.slice(0, 500), userId, userName, JSON.stringify(row)]
+    );
     await safeMyWaschenQuery("DELETE FROM tr_petty_cash WHERE id = ?", [id]);
     notifyPosPettyCashUpdated({ id: Number(id), outletId: rows[0].outlet_id });
     res.json({ success: true, message: "Pengajuan petty cash dihapus" });
   } catch (err) {
     console.error("deletePettyCash error:", err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/** GET /waschen/petty-cash/delete-log — riwayat penghapusan (siapa, kapan, alasan) */
+export const getPettyCashDeleteLog = async (req, res) => {
+  try {
+    const outletId = req.query.outletId ? Number(req.query.outletId) : null;
+    const dateFrom = String(req.query.dateFrom || "").slice(0, 10);
+    const dateTo = String(req.query.dateTo || "").slice(0, 10);
+    const where = ["1=1"];
+    const params = [];
+    if (outletId) { where.push("l.outlet_id = ?"); params.push(outletId); }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dateFrom)) { where.push("l.deleted_at >= ?"); params.push(`${dateFrom} 00:00:00`); }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dateTo)) { where.push("l.deleted_at < DATE_ADD(?, INTERVAL 1 DAY)"); params.push(`${dateTo} 00:00:00`); }
+    const [rows] = await safeMyWaschenQuery(
+      `SELECT l.id, l.petty_cash_id, l.outlet_id, o.name AS outlet_name, l.type, l.is_petty_cash, l.category,
+              l.amount, l.status_before, l.transaction_date, l.reason, l.deleted_by_user_id, l.deleted_by_name,
+              l.deleted_at
+       FROM tr_petty_cash_delete_log l
+       LEFT JOIN mst_outlet o ON o.id = l.outlet_id
+       WHERE ${where.join(" AND ")}
+       ORDER BY l.deleted_at DESC, l.id DESC
+       LIMIT 500`,
+      params
+    );
+    res.json({
+      success: true,
+      data: rows.map((r) => ({
+        id: r.id,
+        pettyCashId: r.petty_cash_id,
+        outletId: r.outlet_id,
+        outletName: r.outlet_name,
+        type: r.type,
+        isPettyCash: parseIsPettyCash(r.is_petty_cash, 1) === 1,
+        category: r.category,
+        amount: num(r.amount),
+        statusBefore: r.status_before,
+        transactionDate: r.transaction_date,
+        reason: r.reason,
+        deletedByName: r.deleted_by_name,
+        deletedAt: r.deleted_at,
+      })),
+    });
+  } catch (err) {
+    console.error("getPettyCashDeleteLog error:", err);
     res.status(500).json({ success: false, message: err.message });
   }
 };

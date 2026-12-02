@@ -1,6 +1,6 @@
 import { safeMyWaschenQuery, safeQuery } from "../../../db/pool.js";
 import { posFileUrl } from "../utils/waschenPosUpload.js";
-import { getShiftPaymentFrom, getShiftRevenue } from "../utils/revenue.js";
+import { getShiftPaymentFrom, getShiftRevenue, isTunaiMethod, REVENUE_LOG_TYPES } from "../utils/revenue.js";
 
 /** Batas upload bukti setoran tunai: H+1 dari tanggal closing (sama dengan POS). */
 const DEPOSIT_DUE_DAYS = 1;
@@ -85,10 +85,10 @@ function formatEmployeeLabel(employeeId, nameMap) {
   return nameMap[employeeId] || `Karyawan #${employeeId}`;
 }
 
-async function enrichShiftRow(row, nameMap) {
+async function enrichShiftRow(row, nameMap, revOverride = null) {
   if (!row) return null;
   // Revenue = uang masuk di shift (tunai / non tunai), dihitung ulang dari log pembayaran
-  const rev = await getShiftRevenue(row);
+  const rev = revOverride || await getShiftRevenue(row);
   return {
     revenueTunai: rev.tunai,
     revenueNonTunai: rev.nonTunai,
@@ -182,6 +182,147 @@ async function loadShiftTransactions(shift) {
     verifiedAt: r.verified_at,
   }));
 }
+const FAR_FUTURE = "9999-12-31 23:59:59";
+const inList = (arr) => arr.map(() => "?").join(",");
+
+/**
+ * Daftar shift dalam SATU kali muat (beberapa query besar, bukan beberapa query per shift).
+ * Hasil sama dengan enrichShiftRow + loadShiftTransactions per shift:
+ * - Rentang pembayaran shift = sejak closing shift sebelumnya di outlet itu (+1 detik, fallback opened_at)
+ *   sampai closed_at (atau sekarang).
+ * - Revenue = log DP/Lunas/Pelunasan amount > 0 + nota lama tanpa log (paid_at).
+ * - Daftar nota = log DP/Lunas/Pelunasan per nota di rentang shift.
+ * Waktu dari DB berupa teks WIB "YYYY-MM-DD HH:MM:SS" (dateStrings) → dibandingkan sebagai teks.
+ */
+async function buildShiftList(rows, nameMap) {
+  if (!rows.length) return [];
+  const outletIds = [...new Set(rows.map((r) => Number(r.outlet_id)))];
+  const minOpened = rows.reduce((m, r) => (r.opened_at < m ? r.opened_at : m), rows[0].opened_at);
+  const maxOpened = rows.reduce((m, r) => (r.opened_at > m ? r.opened_at : m), rows[0].opened_at);
+
+  // 1) Closing sebelumnya per shift
+  const [[closedIn], [closedBefore]] = await Promise.all([
+    safeMyWaschenQuery(
+      `SELECT id, outlet_id, closed_at FROM tr_cashier_shift
+       WHERE outlet_id IN (${inList(outletIds)}) AND status = 'Closed' AND closed_at IS NOT NULL
+         AND closed_at >= ? AND closed_at <= ?`,
+      [...outletIds, minOpened, maxOpened]
+    ),
+    safeMyWaschenQuery(
+      `SELECT outlet_id, MAX(closed_at) AS closed_at FROM tr_cashier_shift
+       WHERE outlet_id IN (${inList(outletIds)}) AND status = 'Closed' AND closed_at IS NOT NULL
+         AND closed_at < ?
+       GROUP BY outlet_id`,
+      [...outletIds, minOpened]
+    ),
+  ]);
+  const addSecond = (ts) => {
+    const d = new Date(`${String(ts).replace(" ", "T")}Z`);
+    d.setUTCSeconds(d.getUTCSeconds() + 1);
+    return d.toISOString().slice(0, 19).replace("T", " ");
+  };
+  const windows = rows.map((row) => {
+    let prev = null;
+    for (const c of closedBefore) if (Number(c.outlet_id) === Number(row.outlet_id)) prev = c.closed_at;
+    for (const c of closedIn) {
+      if (Number(c.outlet_id) !== Number(row.outlet_id) || Number(c.id) === Number(row.id)) continue;
+      if (c.closed_at <= row.opened_at && (!prev || c.closed_at > prev)) prev = c.closed_at;
+    }
+    return { from: prev ? addSecond(prev) : row.opened_at, to: row.closed_at || FAR_FUTURE };
+  });
+  const minFrom = windows.reduce((m, w) => (w.from < m ? w.from : m), windows[0].from);
+  const maxTo = windows.reduce((m, w) => (w.to > m ? w.to : m), windows[0].to);
+  const shiftIds = rows.map((r) => r.id);
+
+  // 2) Log pembayaran, nota lama tanpa log, verifikasi kasir — sekaligus untuk semua shift
+  const [[logs], [legacy], [verifies]] = await Promise.all([
+    safeMyWaschenQuery(
+      `SELECT pl.transaction_id, pl.amount, pl.payment_method, pl.created_at,
+              t.outlet_id, t.order_no, t.payment_status, t.cashier_employee_id,
+              c.name AS customer_name,
+              COALESCE(NULLIF(TRIM(c.full_address), ''), NULLIF(TRIM(c.address), '')) AS customer_address
+       FROM tr_payment_log pl
+       JOIN tr_transaction t ON t.id = pl.transaction_id
+       LEFT JOIN mst_customer c ON c.id = t.customer_id
+       WHERE pl.log_type IN ${REVENUE_LOG_TYPES}
+         AND pl.created_at >= ? AND pl.created_at <= ?
+         AND t.outlet_id IN (${inList(outletIds)}) AND t.is_delete_requested = 0`,
+      [minFrom, maxTo, ...outletIds]
+    ),
+    safeMyWaschenQuery(
+      `SELECT t0.outlet_id, COALESCE(NULLIF(t0.paid_amount, 0), t0.grand_total) AS amount,
+              t0.payment_method, t0.paid_at
+       FROM tr_transaction t0
+       WHERE t0.outlet_id IN (${inList(outletIds)}) AND t0.is_delete_requested = 0
+         AND t0.payment_status <> 'Outstanding' AND t0.paid_at IS NOT NULL
+         AND t0.paid_at >= ? AND t0.paid_at <= ?
+         AND NOT EXISTS (
+           SELECT 1 FROM tr_payment_log p0
+           WHERE p0.transaction_id = t0.id AND p0.log_type IN ${REVENUE_LOG_TYPES} AND p0.amount > 0
+         )`,
+      [...outletIds, minFrom, maxTo]
+    ),
+    safeMyWaschenQuery(
+      `SELECT shift_id, transaction_id, verified_by, verified_at FROM tr_shift_txn_verify
+       WHERE shift_id IN (${inList(shiftIds)})`,
+      shiftIds
+    ),
+  ]);
+  const creatorNames = await getEmployeeNameMap(logs.map((l) => l.cashier_employee_id));
+  const verifyMap = new Map(verifies.map((v) => [`${v.shift_id}:${v.transaction_id}`, v]));
+
+  return Promise.all(rows.map(async (row, idx) => {
+    const { from, to } = windows[idx];
+    const oid = Number(row.outlet_id);
+    let tunai = 0;
+    let nonTunai = 0;
+    const byTxn = new Map();
+    for (const l of logs) {
+      if (Number(l.outlet_id) !== oid || l.created_at < from || l.created_at > to) continue;
+      const amount = Number(l.amount) || 0;
+      if (amount > 0) {
+        if (isTunaiMethod(l.payment_method)) tunai += amount; else nonTunai += amount;
+      }
+      let t = byTxn.get(l.transaction_id);
+      if (!t) {
+        t = { row: l, paid: 0, methods: new Set(), last: l.created_at };
+        byTxn.set(l.transaction_id, t);
+      }
+      t.paid += amount;
+      if (l.payment_method) t.methods.add(l.payment_method);
+      if (l.created_at > t.last) t.last = l.created_at;
+    }
+    for (const g of legacy) {
+      if (Number(g.outlet_id) !== oid || g.paid_at < from || g.paid_at > to) continue;
+      const amount = Number(g.amount) || 0;
+      if (isTunaiMethod(g.payment_method)) tunai += amount; else nonTunai += amount;
+    }
+    const transactions = [...byTxn.entries()]
+      .map(([txnId, t]) => {
+        const v = verifyMap.get(`${row.id}:${txnId}`);
+        return {
+          id: Number(txnId),
+          orderNo: t.row.order_no,
+          cashierEmployeeId: t.row.cashier_employee_id || null,
+          cashierName: t.row.cashier_employee_id ? (creatorNames[t.row.cashier_employee_id] || null) : null,
+          paymentStatus: t.row.payment_status,
+          customerName: t.row.customer_name,
+          customerAddress: t.row.customer_address,
+          paidHere: t.paid,
+          paymentMethod: t.methods.size ? [...t.methods].join(", ") : null,
+          lastPaidAt: t.last,
+          isVerified: Boolean(v),
+          verifiedBy: v?.verified_by || null,
+          verifiedAt: v?.verified_at || null,
+        };
+      })
+      .sort((a, b) => (a.lastPaidAt < b.lastPaidAt ? -1 : a.lastPaidAt > b.lastPaidAt ? 1
+        : String(a.orderNo).localeCompare(String(b.orderNo))));
+    const enriched = await enrichShiftRow(row, nameMap, { tunai, nonTunai, total: tunai + nonTunai });
+    return { ...enriched, transactions };
+  }));
+}
+
 /** GET /waschen/daily-report */
 export async function getDailyReportList(req, res) {
   try {
@@ -207,12 +348,8 @@ export async function getDailyReportList(req, res) {
     ]);
     const nameMap = await getEmployeeNameMap(empIds);
 
-    const data = [];
-    for (const row of rows) {
-      const enriched = await enrichShiftRow(row, nameMap);
-      const transactions = await loadShiftTransactions(row);
-      data.push({ ...enriched, transactions });
-    }
+    // Semua shift dimuat sekaligus (rentang cutoff bisa puluhan shift)
+    const data = await buildShiftList(rows, nameMap);
 
     return res.json({
       success: true,
