@@ -1,6 +1,7 @@
 import { safeMyWaschenQuery, safeQuery, myWaschenPool } from "../../../db/pool.js";
 import { buildProduksiPhotoUrl } from "../HRIS/hrisAssetHelpers.js";
 import { attachQueueNo } from "../utils/queueNo.js";
+import { NON_REVENUE_SQL } from "../utils/revenue.js";
 import { insertDepositMutation, walletFromMethod } from "../utils/wallet.js";
 import { getMemberNotaInfo } from "../utils/memberNota.js";
 import { loadItemPhotos } from "../utils/itemPhotos.js";
@@ -144,6 +145,7 @@ function mapTransactionRow(row) {
     deleteAttachmentUrl: posFileUrl(row.delete_attachment_url),
     deleteRequestedByName: row.delete_requested_by_name || null,
     refundPendingCount: num(row.refund_pending_count),
+    isCompliment: Number(row.is_compliment) === 1,
     itemCount: num(row.item_count),
   };
 }
@@ -226,7 +228,13 @@ const TXN_SELECT = `
          ss.name AS speed_name,
          pf.name AS parfume_name,
          (SELECT COUNT(*) FROM tr_transaction_detail td WHERE td.transaction_id = t.id) AS item_count,
-         (SELECT COUNT(*) FROM tr_transaction_refund rf WHERE rf.transaction_id = t.id AND rf.status = 'Pending') AS refund_pending_count
+         (SELECT COUNT(*) FROM tr_transaction_refund rf WHERE rf.transaction_id = t.id AND rf.status = 'Pending') AS refund_pending_count,
+         -- Compliment: dibayar Potong Saldo Kompensasi/Partnership/KOL (tidak masuk revenue)
+         (${NON_REVENUE_SQL("t.payment_method")} OR EXISTS (
+            SELECT 1 FROM tr_payment_log pcm
+            WHERE pcm.transaction_id = t.id AND pcm.log_type IN ('DP','Lunas','Pelunasan') AND pcm.amount > 0
+              AND ${NON_REVENUE_SQL("pcm.payment_method")}
+         )) AS is_compliment
   FROM tr_transaction t
   LEFT JOIN mst_customer c ON c.id = t.customer_id
   LEFT JOIN mst_outlet o ON o.id = t.outlet_id

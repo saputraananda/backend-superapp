@@ -9,6 +9,7 @@ import { safeMyWaschenQuery } from "../../../db/pool.js";
  *   - Revenue Tunai = metode Tunai/Cash; Revenue Non Tunai = lainnya (termasuk Potong Saldo Member).
  *   - Nota lama tanpa log pembayaran (migrasi Smartlink) = satu pembayaran pada paid_at
  *     sebesar paid_amount (fallback grand_total). Top-up saldo member bukan revenue.
+ *   - Potong Saldo Kompensasi / Partnership / KOL bukan revenue (lihat NON_REVENUE_SQL).
  */
 export const REVENUE_LOG_TYPES = "('DP','Lunas','Pelunasan')";
 
@@ -16,6 +17,17 @@ export const isTunaiMethod = (method) => /tunai|cash/i.test(String(method || "")
 
 /** Ekspresi SQL: 1 bila kolom metode termasuk tunai. */
 export const TUNAI_SQL = (col) => `(LOWER(COALESCE(${col}, '')) REGEXP 'tunai|cash')`;
+
+/**
+ * BUKAN REVENUE (keputusan user 2026-12-03): pembayaran "Potong Saldo Kompensasi / Partnership / KOL"
+ * (saldo gratis) tidak dihitung revenue, tetapi tetap tanggung jawab shift yang menerimanya
+ * (nota tetap masuk daftar nota shift & dicatat terpisah sebagai "bukan revenue").
+ * Potong Saldo Member & Potong Saldo Deposit tetap revenue Non Tunai.
+ */
+export const NON_REVENUE_METHOD_RE = /potong\s*saldo\s*(kompensasi|partnership|kol)\b/i;
+export const isNonRevenueMethod = (method) => NON_REVENUE_METHOD_RE.test(String(method || ''));
+/** Ekspresi SQL: 1 bila kolom metode = Potong Saldo Kompensasi/Partnership/KOL. */
+export const NON_REVENUE_SQL = (col) => `(LOWER(COALESCE(${col}, '')) REGEXP 'potong saldo (kompensasi|partnership|kol)')`;
 
 /**
  * Subquery baris pembayaran revenue di rentang [from, to]:
@@ -26,11 +38,13 @@ export const REVENUE_PAYMENTS_SQL = `
   FROM tr_payment_log pl
   WHERE pl.log_type IN ${REVENUE_LOG_TYPES} AND pl.amount > 0
     AND pl.created_at >= ? AND pl.created_at <= ?
+    AND NOT ${NON_REVENUE_SQL('pl.payment_method')}
   UNION ALL
   SELECT t0.id, COALESCE(NULLIF(t0.paid_amount, 0), t0.grand_total), t0.payment_method, t0.paid_at
   FROM tr_transaction t0
   WHERE t0.payment_status <> 'Outstanding' AND t0.paid_at IS NOT NULL
     AND t0.paid_at >= ? AND t0.paid_at <= ?
+    AND NOT ${NON_REVENUE_SQL('t0.payment_method')}
     AND NOT EXISTS (
       SELECT 1 FROM tr_payment_log p0
       WHERE p0.transaction_id = t0.id AND p0.log_type IN ${REVENUE_LOG_TYPES} AND p0.amount > 0
@@ -82,5 +96,16 @@ export async function getShiftRevenue(shift) {
     if (isTunaiMethod(r.method)) tunai += amount;
     else nonTunai += amount;
   }
-  return { tunai, nonTunai, total: tunai + nonTunai };
+  // Bukan revenue (Potong Saldo Kompensasi/Partnership/KOL) — tetap tanggung jawab shift
+  const [nr] = await safeMyWaschenQuery(
+    `SELECT COALESCE(SUM(pl.amount), 0) AS amount
+     FROM tr_payment_log pl
+     JOIN tr_transaction t ON t.id = pl.transaction_id
+     WHERE pl.log_type IN ${REVENUE_LOG_TYPES} AND pl.amount > 0
+       AND pl.created_at >= ? AND pl.created_at <= ?
+       AND ${NON_REVENUE_SQL("pl.payment_method")}
+       AND t.outlet_id = ? AND t.is_delete_requested = 0`,
+    [from, until, shift.outlet_id]
+  );
+  return { tunai, nonTunai, total: tunai + nonTunai, nonRevenue: Number(nr?.[0]?.amount) || 0 };
 }

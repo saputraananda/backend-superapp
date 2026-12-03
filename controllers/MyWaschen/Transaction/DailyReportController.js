@@ -1,6 +1,6 @@
 import { safeMyWaschenQuery, safeQuery } from "../../../db/pool.js";
 import { posFileUrl } from "../utils/waschenPosUpload.js";
-import { getShiftPaymentFrom, getShiftRevenue, isTunaiMethod, REVENUE_LOG_TYPES } from "../utils/revenue.js";
+import { getShiftPaymentFrom, getShiftRevenue, isTunaiMethod, isNonRevenueMethod, REVENUE_LOG_TYPES } from "../utils/revenue.js";
 
 /** Batas upload bukti setoran tunai: H+1 dari tanggal closing (sama dengan POS). */
 const DEPOSIT_DUE_DAYS = 1;
@@ -93,6 +93,7 @@ async function enrichShiftRow(row, nameMap, revOverride = null) {
     revenueTunai: rev.tunai,
     revenueNonTunai: rev.nonTunai,
     revenueTotal: rev.total,
+    revenueNonRevenue: rev.nonRevenue || 0,
     id: row.id,
     outletId: row.outlet_id,
     cashierEmployeeId: row.cashier_employee_id,
@@ -276,12 +277,14 @@ async function buildShiftList(rows, nameMap) {
     const oid = Number(row.outlet_id);
     let tunai = 0;
     let nonTunai = 0;
+    let nonRevenue = 0; // Potong Saldo Kompensasi/Partnership/KOL: bukan revenue, tetap tanggung jawab shift
     const byTxn = new Map();
     for (const l of logs) {
       if (Number(l.outlet_id) !== oid || l.created_at < from || l.created_at > to) continue;
       const amount = Number(l.amount) || 0;
       if (amount > 0) {
-        if (isTunaiMethod(l.payment_method)) tunai += amount; else nonTunai += amount;
+        if (isNonRevenueMethod(l.payment_method)) nonRevenue += amount;
+        else if (isTunaiMethod(l.payment_method)) tunai += amount; else nonTunai += amount;
       }
       let t = byTxn.get(l.transaction_id);
       if (!t) {
@@ -295,7 +298,8 @@ async function buildShiftList(rows, nameMap) {
     for (const g of legacy) {
       if (Number(g.outlet_id) !== oid || g.paid_at < from || g.paid_at > to) continue;
       const amount = Number(g.amount) || 0;
-      if (isTunaiMethod(g.payment_method)) tunai += amount; else nonTunai += amount;
+      if (isNonRevenueMethod(g.payment_method)) nonRevenue += amount;
+      else if (isTunaiMethod(g.payment_method)) tunai += amount; else nonTunai += amount;
     }
     const transactions = [...byTxn.entries()]
       .map(([txnId, t]) => {
@@ -318,7 +322,7 @@ async function buildShiftList(rows, nameMap) {
       })
       .sort((a, b) => (a.lastPaidAt < b.lastPaidAt ? -1 : a.lastPaidAt > b.lastPaidAt ? 1
         : String(a.orderNo).localeCompare(String(b.orderNo))));
-    const enriched = await enrichShiftRow(row, nameMap, { tunai, nonTunai, total: tunai + nonTunai });
+    const enriched = await enrichShiftRow(row, nameMap, { tunai, nonTunai, total: tunai + nonTunai, nonRevenue });
     return { ...enriched, transactions };
   }));
 }
