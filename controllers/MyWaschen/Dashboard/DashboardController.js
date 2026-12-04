@@ -1,6 +1,6 @@
 import { safeMyWaschenQuery } from "../../../db/pool.js";
 import { defaultCutoffDateRange } from "../utils/cutoffHelpers.js";
-import { REVENUE_PAYMENTS_SQL, revenuePaymentParams, TUNAI_SQL } from "../utils/revenue.js";
+import { REVENUE_PAYMENTS_SQL, revenuePaymentParams, TUNAI_SQL, WASCHEN_SHARE } from "../utils/revenue.js";
 import { addMonths, fillSalesTargets, loadExplicitSalesTargets, toYm } from "../utils/targetWaschen.js";
 
 /**
@@ -88,7 +88,10 @@ export const getRevenueDashboard = async (req, res) => {
         `SELECT COUNT(DISTINCT rp.transaction_id) AS nota_count,
                 COALESCE(SUM(rp.amount), 0) AS revenue,
                 COALESCE(SUM(CASE WHEN ${TUNAI_SQL("rp.method")} THEN rp.amount ELSE 0 END), 0) AS revenue_tunai,
-                COALESCE(SUM(CASE WHEN ${TUNAI_SQL("rp.method")} THEN 0 ELSE rp.amount END), 0) AS revenue_non_tunai
+                COALESCE(SUM(CASE WHEN ${TUNAI_SQL("rp.method")} THEN 0 ELSE rp.amount END), 0) AS revenue_non_tunai,
+                -- Porsi Cleanox (70%) dari nota Cleanox: revenue di sini tetap penuh, Total Sales Portal hanya 30%
+                COALESCE(SUM(rp.amount * (1 - ${WASCHEN_SHARE("t")})), 0) AS cleanox_cut,
+                COUNT(DISTINCT CASE WHEN ${WASCHEN_SHARE("t")} < 1 THEN rp.transaction_id END) AS cleanox_nota_count
          ${fromSql} WHERE ${whereSql}`,
         params
       ),
@@ -186,6 +189,8 @@ export const getRevenueDashboard = async (req, res) => {
           revenue_tunai: Number(s.revenue_tunai) || 0,
           revenue_non_tunai: Number(s.revenue_non_tunai) || 0,
           nota_count: Number(s.nota_count) || 0,
+          cleanox_cut: Math.round(Number(s.cleanox_cut) || 0),
+          cleanox_nota_count: Number(s.cleanox_nota_count) || 0,
           target_period: targetPeriod,
           target_to_date: targetToDate,
           achievement_pct: targetPeriod > 0 ? (revenue / targetPeriod) * 100 : null,
