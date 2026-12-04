@@ -46,6 +46,38 @@ function parseOutletIds(v) {
   return [...new Set(String(v || "").split(",").map((x) => Number(x.trim())).filter((n) => Number.isInteger(n) && n > 0))];
 }
 
+/**
+ * Filter layanan (Master Layanan): serviceId=1,2 dan/atau categoryId=3,4.
+ * Kategori efektif = kategori khusus outlet (mst_service_outlet.category_id) bila diisi, selain itu kategori master.
+ * item: kondisi untuk alias d (detail) + t (nota); nota: nota yang punya minimal satu item tsb.
+ */
+function serviceFilter(q) {
+  const serviceIds = parseOutletIds(q.serviceId);
+  const categoryIds = parseOutletIds(q.categoryId);
+  if (!serviceIds.length && !categoryIds.length) return { item: "", nota: "", params: [], active: false };
+  const conds = [];
+  const params = [];
+  if (serviceIds.length) {
+    conds.push("dx.service_id IN (?)");
+    params.push(serviceIds);
+  }
+  if (categoryIds.length) {
+    conds.push(`EXISTS (
+      SELECT 1 FROM mst_service sx
+      LEFT JOIN mst_service_outlet sox ON sox.service_id = sx.id AND sox.outlet_id = tx.outlet_id AND sox.is_active = 1
+      WHERE sx.id = dx.service_id AND COALESCE(sox.category_id, sx.category_id) IN (?))`);
+    params.push(categoryIds);
+  }
+  const cond = conds.join(" AND ");
+  return {
+    item: ` AND (${cond.replaceAll("dx.", "d.").replaceAll("tx.", "t.")})`,
+    nota: ` AND EXISTS (SELECT 1 FROM tr_transaction_detail dx JOIN tr_transaction tx ON tx.id = dx.transaction_id
+            WHERE dx.transaction_id = t.id AND COALESCE(dx.item_work_status, '') <> 'Dibatalkan' AND ${cond})`,
+    params,
+    active: true,
+  };
+}
+
 const num = (v) => Number(v) || 0;
 const r2 = (v) => Math.round(num(v) * 100) / 100;
 
@@ -60,21 +92,26 @@ export const getOperationalDashboard = async (req, res) => {
     const to = `${dateTo} 23:59:59`;
     const outletSql = outletIds.length ? " AND t.outlet_id IN (?)" : "";
     const outletParam = outletIds.length ? [outletIds] : [];
+    const svc = serviceFilter(req.query);
+    // Query berbasis item: outlet + layanan; query berbasis nota: nota yang punya item layanan tsb
+    const itemSql = outletSql + svc.item;
+    const itemParam = [...outletParam, ...svc.params];
 
     // Item nota masuk di rentang (dasar Kg masuk, posisi pengerjaan, per outlet)
     const inBase = `FROM tr_transaction_detail d
       JOIN tr_transaction t ON t.id = d.transaction_id
       WHERE t.is_delete_requested = 0
         AND COALESCE(d.item_work_status, '') <> 'Dibatalkan'
-        AND t.created_at >= ? AND t.created_at <= ?${outletSql}`;
-    const inParams = [from, to, ...outletParam];
+        AND t.created_at >= ? AND t.created_at <= ?${itemSql}`;
+    const inParams = [from, to, ...itemParam];
+    const plainParams = [from, to, ...outletParam];
 
     // Pekerjaan selesai (QC produksi) di rentang
     const workBase = `FROM tr_item_progress p
       JOIN tr_transaction_detail d ON d.id = p.transaction_detail_id
       JOIN tr_transaction t ON t.id = p.transaction_id
       WHERE p.status = 'done' AND t.is_delete_requested = 0
-        AND p.completed_at >= ? AND p.completed_at <= ?${outletSql}`;
+        AND p.completed_at >= ? AND p.completed_at <= ?${itemSql}`;
 
     const [
       [[sumRow]],
@@ -147,9 +184,9 @@ export const getOperationalDashboard = async (req, res) => {
                 SUM(CASE WHEN t.estimated_finished_at IS NOT NULL AND t.estimated_finished_at < NOW() THEN 1 ELSE 0 END) AS late_items
          FROM tr_transaction_detail d
          JOIN tr_transaction t ON t.id = d.transaction_id
-         WHERE t.is_delete_requested = 0 AND ${POS_ONLY} AND d.item_work_status IN (?)${outletSql}
+         WHERE t.is_delete_requested = 0 AND ${POS_ONLY} AND d.item_work_status IN (?)${itemSql}
          GROUP BY t.outlet_id`,
-        [PROCESS_STATUSES, ...outletParam]
+        [PROCESS_STATUSES, ...itemParam]
       ),
       safeMyWaschenQuery(
         `SELECT p.employee_id, MAX(p.employee_name) AS employee_name, p.stage,
@@ -169,9 +206,9 @@ export const getOperationalDashboard = async (req, res) => {
                 COALESCE(SUM(CASE WHEN ${IS_KG} THEN d.qty ELSE 0 END), 0) AS kg
          FROM tr_transaction_detail d
          JOIN tr_transaction t ON t.id = d.transaction_id
-         WHERE t.is_delete_requested = 0 AND ${POS_ONLY} AND d.item_work_status IN (?)${outletSql}
+         WHERE t.is_delete_requested = 0 AND ${POS_ONLY} AND d.item_work_status IN (?)${itemSql}
          GROUP BY d.item_work_status`,
-        [[...PROCESS_STATUSES, ...READY_STATUSES], ...outletParam]
+        [[...PROCESS_STATUSES, ...READY_STATUSES], ...itemParam]
       ),
       safeMyWaschenQuery(
         `SELECT id, outlet_code, name, full_name FROM mst_outlet
@@ -184,9 +221,9 @@ export const getOperationalDashboard = async (req, res) => {
                 SUM(CASE WHEN ${EXPRESS_SQL} THEN 1 ELSE 0 END) AS express_count,
                 SUM(CASE WHEN t.is_delivery = 1 THEN 1 ELSE 0 END) AS delivery_count
          FROM tr_transaction t
-         WHERE t.is_delete_requested = 0 AND t.created_at >= ? AND t.created_at <= ?${outletSql}
+         WHERE t.is_delete_requested = 0 AND t.created_at >= ? AND t.created_at <= ?${outletSql}${svc.nota}
          GROUP BY t.outlet_id`,
-        inParams
+        [...plainParams, ...svc.params]
       ),
       // Komplain (tanggal diajukan), arsip tidak dihitung
       safeMyWaschenQuery(
@@ -197,7 +234,7 @@ export const getOperationalDashboard = async (req, res) => {
          WHERE c.progress <> 'Archive' AND c.submitted_at >= ? AND c.submitted_at <= ?
            ${outletIds.length ? "AND c.outlet_id IN (?)" : ""}
          GROUP BY c.outlet_id`,
-        inParams
+        plainParams
       ).catch((err) => (err?.code === "ER_NO_SUCH_TABLE" ? [[]] : Promise.reject(err))),
       // Petty cash (tanggal transaksi): Kas Keluar petty (Pengajuan + Disetujui) & Kas Masuk disetujui
       safeMyWaschenQuery(
@@ -210,15 +247,15 @@ export const getOperationalDashboard = async (req, res) => {
          WHERE pc.transaction_date >= ? AND pc.transaction_date <= ?
            ${outletIds.length ? "AND pc.outlet_id IN (?)" : ""}
          GROUP BY pc.outlet_id`,
-        inParams
+        plainParams
       ),
       // Revenue (uang masuk pembayaran, definisi sama Dashboard Revenue)
       safeMyWaschenQuery(
         `SELECT t.outlet_id, COALESCE(SUM(rp.amount), 0) AS revenue
          FROM (${REVENUE_PAYMENTS_SQL}) rp JOIN tr_transaction t ON t.id = rp.transaction_id
-         WHERE t.is_delete_requested = 0${outletSql}
+         WHERE t.is_delete_requested = 0${outletSql}${svc.nota}
          GROUP BY t.outlet_id`,
-        [...revenuePaymentParams(from, to), ...outletParam]
+        [...revenuePaymentParams(from, to), ...outletParam, ...svc.params]
       ),
     ]);
     const byOutlet = (rows) => new Map(rows.map((r) => [Number(r.outlet_id), r]));
@@ -376,7 +413,7 @@ export const getOperationalDashboard = async (req, res) => {
         outlets,
         workers,
         stageTotals,
-        meta: { dateFrom, dateTo, today: todayWib(), truncatedDays: days.length >= 92 },
+        meta: { dateFrom, dateTo, today: todayWib(), truncatedDays: days.length >= 92, serviceFiltered: svc.active },
       },
     });
   } catch (err) {
@@ -416,6 +453,11 @@ export const getOperationalItems = async (req, res) => {
     if (outletIds.length) {
       where.push("t.outlet_id IN (?)");
       params.push(outletIds);
+    }
+    const svcItems = serviceFilter(q);
+    if (svcItems.active) {
+      where.push(svcItems.item.replace(/^ AND /, ""));
+      params.push(...svcItems.params);
     }
     if (q.unit === "kg") where.push(IS_KG);
     else if (q.unit === "satuan") where.push(`NOT (${IS_KG})`);
@@ -543,6 +585,7 @@ export const getOperationalDetail = async (req, res) => {
     const to = `${dateTo} 23:59:59`;
     const type = String(req.query.type || "");
     const LIMIT = 1000;
+    const svc = serviceFilter(req.query);
     let rows = [];
 
     if (type === "nota") {
@@ -550,16 +593,16 @@ export const getOperationalDetail = async (req, res) => {
         `SELECT t.id, t.order_no, t.created_at, t.grand_total, t.payment_status, t.work_status, t.speed_id, t.is_delivery,
                 c.name AS customer_name, o.outlet_code,
                 COALESCE((SELECT SUM(d.qty) FROM tr_transaction_detail d WHERE d.transaction_id = t.id AND ${IS_KG}
-                           AND COALESCE(d.item_work_status, '') <> 'Dibatalkan'), 0) AS kg,
+                           AND COALESCE(d.item_work_status, '') <> 'Dibatalkan'${svc.item}), 0) AS kg,
                 COALESCE((SELECT SUM(d.qty) FROM tr_transaction_detail d WHERE d.transaction_id = t.id AND NOT (${IS_KG})
-                           AND COALESCE(d.item_work_status, '') <> 'Dibatalkan'), 0) AS non_kg_qty
+                           AND COALESCE(d.item_work_status, '') <> 'Dibatalkan'${svc.item}), 0) AS non_kg_qty
          FROM tr_transaction t
          LEFT JOIN mst_customer c ON c.id = t.customer_id
          LEFT JOIN mst_outlet o ON o.id = t.outlet_id
          WHERE t.is_delete_requested = 0 AND t.created_at >= ? AND t.created_at <= ?
-           ${outletIds.length ? "AND t.outlet_id IN (?)" : ""}
+           ${outletIds.length ? "AND t.outlet_id IN (?)" : ""}${svc.nota}
          ORDER BY t.created_at DESC LIMIT ${LIMIT}`,
-        [from, to, ...(outletIds.length ? [outletIds] : [])]
+        [...svc.params, ...svc.params, from, to, ...(outletIds.length ? [outletIds] : []), ...svc.params]
       );
       rows = rows.map((r) => ({
         ...r, kg: r2(r.kg), non_kg_qty: r2(r.non_kg_qty), grand_total: num(r.grand_total),
@@ -572,9 +615,9 @@ export const getOperationalDetail = async (req, res) => {
          JOIN tr_transaction t ON t.id = rp.transaction_id
          LEFT JOIN mst_customer c ON c.id = t.customer_id
          LEFT JOIN mst_outlet o ON o.id = t.outlet_id
-         WHERE t.is_delete_requested = 0 ${outletIds.length ? "AND t.outlet_id IN (?)" : ""}
+         WHERE t.is_delete_requested = 0 ${outletIds.length ? "AND t.outlet_id IN (?)" : ""}${svc.nota}
          ORDER BY rp.paid_at DESC LIMIT ${LIMIT}`,
-        [...revenuePaymentParams(from, to), ...(outletIds.length ? [outletIds] : [])]
+        [...revenuePaymentParams(from, to), ...(outletIds.length ? [outletIds] : []), ...svc.params]
       );
       rows = rows.map((r) => ({ ...r, amount: num(r.amount) }));
     } else if (type === "complaint") {
