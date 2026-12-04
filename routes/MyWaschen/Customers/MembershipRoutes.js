@@ -2,8 +2,8 @@ import path from "path";
 import express from "express";
 import multer from "multer";
 import { requireAuth } from "../../../middleware/auth.js";
-import { getMemberships, getMembershipPayments } from "../../../controllers/MyWaschen/HRIS/MembershipController.js";
-import { activateMembership, getMembershipPaymentMethods } from "../../../controllers/MyWaschen/Transaction/MembershipActivateController.js";
+import { getMemberships, getMembershipPayments } from "../../../controllers/MyWaschen/Customers/MembershipController.js";
+import { activateMembership, getMembershipPaymentMethods } from "../../../controllers/MyWaschen/Customers/MembershipActivateController.js";
 
 const router = express.Router();
 

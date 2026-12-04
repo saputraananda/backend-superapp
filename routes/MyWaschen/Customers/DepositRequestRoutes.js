@@ -11,8 +11,8 @@ import {
   createDepositDirect,
   getDepositCustomers,
   getDepositMutations,
-} from "../../../controllers/MyWaschen/Transaction/DepositRequestController.js";
-import { createPaidDepositAdmin } from "../../../controllers/MyWaschen/Transaction/MembershipActivateController.js";
+} from "../../../controllers/MyWaschen/Customers/DepositRequestController.js";
+import { createPaidDepositAdmin } from "../../../controllers/MyWaschen/Customers/MembershipActivateController.js";
 
 // Bukti bayar deposit berbayar diteruskan ke server POS (tidak ditulis ke disk Alsa)
 const proofUpload = multer({
