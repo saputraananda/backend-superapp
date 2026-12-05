@@ -559,6 +559,69 @@ export const getOperationalItems = async (req, res) => {
 };
 
 
+/**
+ * GET /waschen/dashboard/operational/worker?employeeId=|employeeName=&outletId=&serviceId=&dateFrom=&dateTo=
+ * Pekerjaan satu karyawan: QC produksi selesai (status done) di rentang, filter outlet & layanan sama
+ * dengan panel "Siapa yang Mengerjakan". Maks 2000 baris, terbaru di atas.
+ */
+export const getOperationalWorkerWork = async (req, res) => {
+  try {
+    const q = req.query;
+    const { dateFrom, dateTo } = resolveRange(q);
+    const outletIds = parseOutletIds(q.outletId);
+    const employeeId = Number(q.employeeId) || 0;
+    const employeeName = String(q.employeeName || "").trim();
+    if (!employeeId && !employeeName) {
+      return res.status(400).json({ success: false, message: "employeeId atau employeeName wajib" });
+    }
+    const svc = serviceFilter(q);
+    const LIMIT = 2000;
+    const [rows] = await safeMyWaschenQuery(
+      `SELECT p.id, p.stage, p.completed_at, p.qc_status, p.employee_name,
+              d.id AS detail_id, d.service_name, d.qty, d.unit, d.item_work_status,
+              t.order_no, t.speed_id, c.name AS customer_name, o.outlet_code
+       FROM tr_item_progress p
+       JOIN tr_transaction_detail d ON d.id = p.transaction_detail_id
+       JOIN tr_transaction t ON t.id = p.transaction_id
+       LEFT JOIN mst_customer c ON c.id = t.customer_id
+       LEFT JOIN mst_outlet o ON o.id = t.outlet_id
+       WHERE p.status = 'done' AND t.is_delete_requested = 0
+         AND p.completed_at >= ? AND p.completed_at <= ?
+         AND ${employeeId ? "p.employee_id = ?" : "p.employee_id IS NULL AND p.employee_name = ?"}
+         ${outletIds.length ? "AND t.outlet_id IN (?)" : ""}${svc.item}
+       ORDER BY p.completed_at DESC, p.id DESC
+       LIMIT ${LIMIT}`,
+      [
+        `${dateFrom} 00:00:00`, `${dateTo} 23:59:59`,
+        employeeId || employeeName,
+        ...(outletIds.length ? [outletIds] : []),
+        ...svc.params,
+      ]
+    );
+    const items = rows.map((r) => ({
+      id: r.id,
+      stage: r.stage,
+      stage_label: STAGE_LABELS[r.stage] || r.stage,
+      completed_at: r.completed_at,
+      qc_status: r.qc_status,
+      detail_id: r.detail_id,
+      service_name: r.service_name,
+      qty: r2(r.qty),
+      unit: r.unit,
+      is_kg: String(r.unit || "").trim().toLowerCase() === "kg",
+      status: r.item_work_status,
+      order_no: r.order_no,
+      is_express: Number(r.speed_id) === 2,
+      customer_name: r.customer_name,
+      outlet_code: r.outlet_code,
+    }));
+    res.json({ success: true, data: { items, truncated: items.length >= LIMIT, meta: { dateFrom, dateTo } } });
+  } catch (err) {
+    console.error("getOperationalWorkerWork error:", err);
+    res.status(500).json({ success: false, message: err.message || "Gagal memuat pekerjaan karyawan" });
+  }
+};
+
 async function employeeNames(ids) {
   const unique = [...new Set((ids || []).map(Number).filter((id) => id > 0))];
   if (!unique.length) return {};
