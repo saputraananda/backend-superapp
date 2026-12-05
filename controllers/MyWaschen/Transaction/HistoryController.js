@@ -485,10 +485,12 @@ export const getTransactionById = async (req, res) => {
       safeMyWaschenQuery(
         `SELECT td.*, s.code AS service_code,
                 COALESCE(ml.name, CASE WHEN td.laundry_method_id = 2 THEN 'Dry Clean' ELSE 'Wet Clean' END) AS laundry_method_name,
-                COALESCE(ml.code, CASE WHEN td.laundry_method_id = 2 THEN 'DC' ELSE 'WC' END) AS laundry_method_code
+                COALESCE(ml.code, CASE WHEN td.laundry_method_id = 2 THEN 'DC' ELSE 'WC' END) AS laundry_method_code,
+                COALESCE(po.full_name, po.name) AS production_outlet_name, po.outlet_code AS production_outlet_code
          FROM tr_transaction_detail td
          LEFT JOIN mst_service s ON s.id = td.service_id
          LEFT JOIN mst_method_laundry ml ON ml.id = td.laundry_method_id
+         LEFT JOIN mst_outlet po ON po.id = td.production_outlet_id
          WHERE td.transaction_id = ?
          ORDER BY td.id ASC`,
         [row.id]
@@ -564,6 +566,7 @@ export const getTransactionById = async (req, res) => {
       ...progressRows.map((p) => p.hold_resolved_by),
       ...logs.map((l) => l.cashier_employee_id),
       ...smartlinkEmployeeIds(smartlinkRows),
+      ...details.map((d) => d.production_assigned_by),
       row.cashier_employee_id,
       row.settled_by_employee_id,
     ]);
@@ -657,6 +660,10 @@ export const getTransactionById = async (req, res) => {
       workers: [...(smartlinkByDetail[d.id] || []), ...(progressByDetail[d.id] || [])].sort(byTime),
       bag_history: Object.values(bagsByDetail[d.id] || {}),
       kg_items: kgByDetail[d.id] || [],
+      // Distribusi Drop Point: siapa yang membagi item ke outlet produksi lain
+      production_assigned_by_name: d.production_assigned_by
+        ? empMap[d.production_assigned_by] || `Karyawan #${d.production_assigned_by}`
+        : null,
     }));
 
     let cashierName = null;
