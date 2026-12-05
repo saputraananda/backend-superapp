@@ -120,7 +120,8 @@ const PETTY_ROW_SQL = "(type = 'Masuk' OR COALESCE(is_petty_cash, 1) = 1)";
 
 /**
  * Saldo petty cash = buku kas outlet (keputusan user 2026-12-04, sama dengan POS):
- * Σ Kas Masuk Disetujui − Σ Kas Keluar Petty Cash (Pengajuan + Disetujui), seluruh catatan.
+ * Σ Kas Masuk (Pengajuan + Disetujui) − Σ Kas Keluar Petty Cash (Pengajuan + Disetujui), seluruh catatan.
+ * (2026-12-05: Kas Masuk langsung menambah laci sejak dicatat, sama seperti Kas Keluar; Ditolak tidak dihitung.)
  * initialPettyCash = saldo sebelum shift yang sedang buka dibuka.
  */
 async function getOutletPettyBalance(outletId) {
@@ -133,9 +134,9 @@ async function getOutletPettyBalance(outletId) {
   const from = shift?.opened_at || "1970-01-01 00:00:00";
   const [rows] = await safeMyWaschenQuery(
     `SELECT
-       COALESCE(SUM(CASE WHEN type = 'Masuk' AND status = 'Disetujui' THEN amount
+       COALESCE(SUM(CASE WHEN type = 'Masuk' AND status IN ('Disetujui', 'Pengajuan') THEN amount
                          WHEN type = 'Keluar' AND status IN ('Disetujui', 'Pengajuan') THEN -amount ELSE 0 END), 0) AS bal,
-       COALESCE(SUM(CASE WHEN transaction_date < ? AND type = 'Masuk' AND status = 'Disetujui' THEN amount
+       COALESCE(SUM(CASE WHEN transaction_date < ? AND type = 'Masuk' AND status IN ('Disetujui', 'Pengajuan') THEN amount
                          WHEN transaction_date < ? AND type = 'Keluar' AND status IN ('Disetujui', 'Pengajuan') THEN -amount ELSE 0 END), 0) AS opening
      FROM tr_petty_cash
      WHERE outlet_id = ? AND ${PETTY_ROW_SQL}`,
