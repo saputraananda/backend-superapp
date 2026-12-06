@@ -456,6 +456,80 @@ export const getTransactions = async (req, res) => {
   }
 };
 
+/**
+ * POST /waschen/transactions/export-detail { ids: number[] } — sheet "Detail" Download Excel.
+ * Satu baris per item + petugas/waktu tahap terakhir per stage (QC ulang menimpa, sama dengan detail nota).
+ */
+export const getTransactionsExportDetail = async (req, res) => {
+  try {
+    const ids = [...new Set((req.body?.ids || []).map(Number).filter((n) => n > 0))];
+    if (!ids.length) return res.json({ success: true, data: [] });
+    if (ids.length > 1000) {
+      return res.status(400).json({ success: false, message: "Maksimal 1000 nota per permintaan" });
+    }
+    const ph = ids.map(() => "?").join(",");
+    const [[details], [progressRows]] = await Promise.all([
+      safeMyWaschenQuery(
+        `SELECT td.id, td.transaction_id, td.service_name, s.code AS service_code, td.qty, td.unit, td.unit_price, td.subtotal,
+                td.item_work_status, td.brand, td.color, td.condition_notes, td.has_finding, td.finding_note,
+                COALESCE(ml.name, CASE WHEN td.laundry_method_id = 2 THEN 'Dry Clean' ELSE 'Wet Clean' END) AS laundry_method_name,
+                COALESCE(po.full_name, po.name) AS production_outlet_name
+         FROM tr_transaction_detail td
+         LEFT JOIN mst_service s ON s.id = td.service_id
+         LEFT JOIN mst_method_laundry ml ON ml.id = td.laundry_method_id
+         LEFT JOIN mst_outlet po ON po.id = td.production_outlet_id
+         WHERE td.transaction_id IN (${ph})
+         ORDER BY td.transaction_id ASC, td.id ASC`,
+        ids
+      ),
+      safeMyWaschenQuery(
+        `SELECT id, transaction_detail_id, stage, employee_id, employee_name, status, qc_status, completed_at
+         FROM tr_item_progress
+         WHERE transaction_id IN (${ph})
+         ORDER BY completed_at ASC, id ASC`,
+        ids
+      ),
+    ]);
+
+    const empMap = await fetchEmployeeNameMap(progressRows.filter((p) => !p.employee_name).map((p) => p.employee_id));
+    const stagesByDetail = {};
+    for (const p of progressRows) {
+      const stages = (stagesByDetail[p.transaction_detail_id] ||= {});
+      const prev = stages[p.stage];
+      stages[p.stage] = {
+        employee_name: p.employee_name || empMap[p.employee_id] || null,
+        completed_at: p.completed_at,
+        skipped: p.status === "skipped",
+        qc_status: p.qc_status || null,
+        count: (prev?.count || 0) + 1,
+      };
+    }
+
+    const data = details.map((d) => ({
+      id: d.id,
+      transactionId: d.transaction_id,
+      serviceName: d.service_name,
+      serviceCode: d.service_code,
+      laundryMethod: d.laundry_method_name,
+      qty: num(d.qty),
+      unit: d.unit,
+      unitPrice: num(d.unit_price),
+      subtotal: num(d.subtotal),
+      itemWorkStatus: d.item_work_status,
+      brand: d.brand,
+      color: d.color,
+      conditionNotes: d.condition_notes,
+      findingNote: Number(d.has_finding) === 1 ? d.finding_note || "Ada temuan" : null,
+      productionOutlet: d.production_outlet_name,
+      stages: stagesByDetail[d.id] || {},
+    }));
+    res.json({ success: true, data });
+  } catch (err) {
+    console.error("getTransactionsExportDetail error:", err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
 /** GET /waschen/transactions/:id/member-info — blok member di cetak nota (null = bukan member) */
 export const getTransactionMemberInfo = async (req, res) => {
   try {
