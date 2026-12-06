@@ -722,3 +722,129 @@ export const getOperationalDetail = async (req, res) => {
     res.status(500).json({ success: false, message: err.message || "Gagal memuat rincian" });
   }
 };
+
+/**
+ * GET /waschen/dashboard/operational/drop-point?outletId=&dateFrom=&dateTo=&serviceId=
+ * Distribusi nota outlet Drop Point (mst_outlet.is_drop_point = 1) ke cabang produksi:
+ * per drop point → per cabang tujuan (nota, item, Kg) + yang belum dibagi.
+ * Dasar periode = nota dibuat (t.created_at), sama dengan kartu ringkasan lain.
+ *
+ * Tambah &detail=1[&dropPointId=][&target=<outletId>|none] → rincian per item:
+ * kapan dibagi, oleh siapa, ke mana (maks 2000 baris).
+ */
+export const getOperationalDropPoint = async (req, res) => {
+  try {
+    const { dateFrom, dateTo } = resolveRange(req.query);
+    const outletIds = parseOutletIds(req.query.outletId);
+    const from = `${dateFrom} 00:00:00`;
+    const to = `${dateTo} 23:59:59`;
+    const svc = serviceFilter(req.query);
+
+    let where = `dp.is_drop_point = 1 AND t.is_delete_requested = 0 AND d.is_production = 1
+      AND COALESCE(d.item_work_status, '') <> 'Dibatalkan'
+      AND t.created_at >= ? AND t.created_at <= ?${outletIds.length ? " AND t.outlet_id IN (?)" : ""}${svc.item}`;
+    const params = [from, to, ...(outletIds.length ? [outletIds] : []), ...svc.params];
+    const base = `FROM tr_transaction_detail d
+      JOIN tr_transaction t ON t.id = d.transaction_id
+      JOIN mst_outlet dp ON dp.id = t.outlet_id
+      LEFT JOIN mst_outlet po ON po.id = d.production_outlet_id`;
+
+    if (String(req.query.detail || "") === "1") {
+      const dropPointId = Number(req.query.dropPointId) || 0;
+      if (dropPointId) { where += " AND t.outlet_id = ?"; params.push(dropPointId); }
+      const target = String(req.query.target || "");
+      if (target === "none") where += " AND d.production_outlet_id IS NULL";
+      else if (Number(target) > 0) { where += " AND d.production_outlet_id = ?"; params.push(Number(target)); }
+      else if (target === "assigned") where += " AND d.production_outlet_id IS NOT NULL";
+
+      const LIMIT = 2000;
+      const [rows] = await safeMyWaschenQuery(
+        `SELECT d.id, t.order_no, DATE_FORMAT(t.created_at, '%Y-%m-%d %H:%i:%s') AS created_at,
+                c.name AS customer_name,
+                COALESCE(NULLIF(TRIM(c.full_address), ''), NULLIF(TRIM(c.address), '')) AS customer_address,
+                d.service_name, d.qty, d.unit, d.item_work_status,
+                t.outlet_id AS drop_point_id, COALESCE(dp.full_name, dp.name) AS drop_point_name,
+                d.production_outlet_id, COALESCE(po.full_name, po.name) AS production_outlet_name,
+                DATE_FORMAT(d.production_assigned_at, '%Y-%m-%d %H:%i:%s') AS assigned_at,
+                d.production_assigned_by
+         ${base}
+         LEFT JOIN mst_customer c ON c.id = t.customer_id
+         WHERE ${where}
+         ORDER BY d.production_assigned_at IS NULL, d.production_assigned_at DESC, t.created_at DESC, d.id ASC
+         LIMIT ${LIMIT}`,
+        params
+      );
+      const names = await employeeNames(rows.map((r) => r.production_assigned_by));
+      const data = rows.map((r) => ({
+        ...r,
+        qty: r2(r.qty),
+        assigned_by_name: r.production_assigned_by
+          ? names[r.production_assigned_by] || `Karyawan #${r.production_assigned_by}`
+          : null,
+      }));
+      return res.json({ success: true, data: { rows: data, truncated: rows.length >= LIMIT, meta: { dateFrom, dateTo } } });
+    }
+
+    const [rows] = await safeMyWaschenQuery(
+      `SELECT t.outlet_id AS drop_point_id, COALESCE(dp.full_name, dp.name) AS drop_point_name, dp.outlet_code,
+              d.production_outlet_id, COALESCE(po.full_name, po.name) AS production_outlet_name,
+              COUNT(DISTINCT t.id) AS nota_count, COUNT(*) AS item_count,
+              COALESCE(SUM(CASE WHEN ${IS_KG} THEN d.qty ELSE 0 END), 0) AS kg,
+              COALESCE(SUM(CASE WHEN ${IS_KG} THEN 0 ELSE d.qty END), 0) AS non_kg_qty,
+              SUM(d.item_work_status IN ('Siap Diambil','Siap Diantar','Sedang Diantar','Selesai')) AS ready_items,
+              DATE_FORMAT(MAX(d.production_assigned_at), '%Y-%m-%d %H:%i:%s') AS last_assigned_at
+       ${base}
+       WHERE ${where}
+       GROUP BY t.outlet_id, dp.full_name, dp.name, dp.outlet_code, d.production_outlet_id, po.full_name, po.name
+       ORDER BY drop_point_name, d.production_outlet_id IS NULL, item_count DESC`,
+      params
+    );
+    // Nota per drop point (satu nota bisa terbagi ke beberapa cabang → dihitung sekali)
+    const [notaRows] = await safeMyWaschenQuery(
+      `SELECT t.outlet_id AS drop_point_id, COUNT(DISTINCT t.id) AS nota_count,
+              COUNT(DISTINCT CASE WHEN d.production_outlet_id IS NULL THEN t.id END) AS unassigned_nota
+       ${base}
+       WHERE ${where}
+       GROUP BY t.outlet_id`,
+      params
+    );
+    const notaBy = new Map(notaRows.map((r) => [r.drop_point_id, r]));
+
+    const map = new Map();
+    for (const r of rows) {
+      if (!map.has(r.drop_point_id)) {
+        const n = notaBy.get(r.drop_point_id) || {};
+        map.set(r.drop_point_id, {
+          drop_point_id: r.drop_point_id,
+          drop_point_name: r.drop_point_name,
+          outlet_code: r.outlet_code,
+          nota_count: num(n.nota_count),
+          unassigned_nota: num(n.unassigned_nota),
+          item_count: 0, kg: 0, non_kg_qty: 0,
+          unassigned: null,
+          targets: [],
+        });
+      }
+      const g = map.get(r.drop_point_id);
+      const row = {
+        outlet_id: r.production_outlet_id,
+        outlet_name: r.production_outlet_name,
+        nota_count: num(r.nota_count),
+        item_count: num(r.item_count),
+        kg: r2(r.kg),
+        non_kg_qty: r2(r.non_kg_qty),
+        ready_items: num(r.ready_items),
+        last_assigned_at: r.last_assigned_at,
+      };
+      g.item_count += row.item_count;
+      g.kg = r2(g.kg + row.kg);
+      g.non_kg_qty = r2(g.non_kg_qty + row.non_kg_qty);
+      if (r.production_outlet_id == null) g.unassigned = row;
+      else g.targets.push(row);
+    }
+    res.json({ success: true, data: { dropPoints: [...map.values()], meta: { dateFrom, dateTo } } });
+  } catch (err) {
+    console.error("getOperationalDropPoint error:", err);
+    res.status(500).json({ success: false, message: err.message || "Gagal memuat distribusi drop point" });
+  }
+};

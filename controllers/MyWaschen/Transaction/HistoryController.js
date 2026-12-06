@@ -473,7 +473,8 @@ export const getTransactionsExportDetail = async (req, res) => {
         `SELECT td.id, td.transaction_id, td.service_name, s.code AS service_code, td.qty, td.unit, td.unit_price, td.subtotal,
                 td.item_work_status, td.brand, td.color, td.condition_notes, td.has_finding, td.finding_note,
                 COALESCE(ml.name, CASE WHEN td.laundry_method_id = 2 THEN 'Dry Clean' ELSE 'Wet Clean' END) AS laundry_method_name,
-                COALESCE(po.full_name, po.name) AS production_outlet_name
+                COALESCE(po.full_name, po.name) AS production_outlet_name,
+                td.production_assigned_at, td.production_assigned_by
          FROM tr_transaction_detail td
          LEFT JOIN mst_service s ON s.id = td.service_id
          LEFT JOIN mst_method_laundry ml ON ml.id = td.laundry_method_id
@@ -491,7 +492,10 @@ export const getTransactionsExportDetail = async (req, res) => {
       ),
     ]);
 
-    const empMap = await fetchEmployeeNameMap(progressRows.filter((p) => !p.employee_name).map((p) => p.employee_id));
+    const empMap = await fetchEmployeeNameMap([
+      ...progressRows.filter((p) => !p.employee_name).map((p) => p.employee_id),
+      ...details.map((d) => d.production_assigned_by),
+    ]);
     const stagesByDetail = {};
     for (const p of progressRows) {
       const stages = (stagesByDetail[p.transaction_detail_id] ||= {});
@@ -521,6 +525,11 @@ export const getTransactionsExportDetail = async (req, res) => {
       conditionNotes: d.condition_notes,
       findingNote: Number(d.has_finding) === 1 ? d.finding_note || "Ada temuan" : null,
       productionOutlet: d.production_outlet_name,
+      // Distribusi Drop Point: kapan & oleh siapa item dibagi ke cabang produksi
+      productionAssignedAt: d.production_outlet_name ? d.production_assigned_at : null,
+      productionAssignedBy: d.production_outlet_name
+        ? (d.production_assigned_by ? empMap[d.production_assigned_by] || `Karyawan #${d.production_assigned_by}` : "Tidak tercatat")
+        : null,
       stages: stagesByDetail[d.id] || {},
     }));
     res.json({ success: true, data });
