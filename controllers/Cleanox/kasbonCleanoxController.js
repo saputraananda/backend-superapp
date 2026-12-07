@@ -1,17 +1,83 @@
 import fs from "fs";
 import { nowWIB, wibNow } from "../../utils/timeWIB.js";
 import path from "path";
-import { safeQuery, safeCleanoxQuery } from "../../db/pool.js";
+import { safeQuery, safeCleanoxQuery, cleanoxPool } from "../../db/pool.js";
 import { CLEANOX_KASBON_DIR } from "../../middleware/upload.js";
 import {
 	getCleanoxProduksiEmployeeIds,
 	getCleanoxProduksiRoleMap,
 } from "./utils/cleanoxProduksiEmployees.js";
+import {
+	buildKasbonSummary,
+	checkKasbonLimit,
+	insertSchedule,
+	resolveTenor,
+	splitInstallments,
+} from "./utils/kasbonLimitCleanox.js";
 
 const CLEANOX_COMPANY_ID = 3;
 const ALLOWED_TYPES = new Set(["kasbon", "pinjaman"]);
 const ALLOWED_STATUSES = new Set(["pengajuan", "proses", "disetujui", "ditolak"]);
 const ALLOWED_PAYMENT_METHODS = new Set(["tunai", "potong_gaji", "transfer", "lainnya"]);
+const SCHEDULE_PAYMENT_METHODS = new Set(["potong_gaji", "langsung"]);
+const PENDING_STATUSES = new Set(["pengajuan", "proses"]);
+const INVALID_TENOR_MESSAGE = "Jumlah termin pinjaman harus 1 sampai 36";
+
+// Total terbayar dan penanda jadwal per pengajuan.
+async function getPaymentTotals(kasbonIds) {
+	if (!kasbonIds.length) return new Map();
+	const placeholders = kasbonIds.map(() => "?").join(",");
+	const [rows] = await safeCleanoxQuery(
+		`
+			SELECT kasbon_id,
+				SUM(CASE WHEN status = 'terbayar' THEN amount ELSE 0 END) AS total_paid,
+				MAX(installment_no IS NOT NULL) AS has_schedule
+			FROM tr_worker_kasbon_payment
+			WHERE kasbon_id IN (${placeholders})
+			GROUP BY kasbon_id
+		`,
+		kasbonIds
+	);
+	return new Map(
+		(rows || []).map((r) => [
+			Number(r.kasbon_id),
+			{ totalPaid: Number(r.total_paid || 0), hasSchedule: Number(r.has_schedule) === 1 },
+		])
+	);
+}
+
+// Sisa hanya bermakna untuk pinjaman atau pengajuan yang punya jadwal cicilan.
+function describePayments(kasbon, { totalPaid = 0, hasSchedule = false } = {}) {
+	const tracked = kasbon.type === "pinjaman" || hasSchedule;
+	return {
+		has_schedule: hasSchedule,
+		total_paid: tracked ? totalPaid : null,
+		remaining: tracked && kasbon.amount_approved != null ? Number(kasbon.amount_approved) - totalPaid : null,
+	};
+}
+
+class KasbonRuleError extends Error {}
+
+async function runCleanoxTransaction(work) {
+	const connection = await cleanoxPool.getConnection();
+	try {
+		await connection.beginTransaction();
+		const result = await work(connection);
+		await connection.commit();
+		return result;
+	} catch (err) {
+		await connection.rollback();
+		throw err;
+	} finally {
+		connection.release();
+	}
+}
+
+// Multer sudah menyimpan berkas sebelum validasi, jadi dibuang saat ditolak.
+function rejectUpload(req, res, status, message) {
+	unlinkProof(req.file?.filename);
+	return res.status(status).json({ message });
+}
 
 // Cutoff: tgl 26 bulan lalu s/d tgl 25 bulan ini.
 // Jika hari ini > 25, aktifkan cutoff bulan depan.
@@ -199,17 +265,6 @@ async function assertCleanoxEmployee(employeeId) {
 function enrichRow(row, empMap, paymentMap, cutoffMap, cutoff) {
 	const workerId = Number(row.worker_id);
 	const emp = empMap.get(workerId) || {};
-	const totalPaid =
-		row.type === "pinjaman" && row.status === "disetujui"
-			? paymentMap.get(Number(row.id)) ?? 0
-			: row.type === "pinjaman"
-				? paymentMap.get(Number(row.id)) ?? 0
-				: null;
-	const remaining =
-		row.type === "pinjaman" && row.amount_approved != null
-			? Number(row.amount_approved) - (paymentMap.get(Number(row.id)) ?? 0)
-			: null;
-
 	return {
 		...row,
 		employee_id: workerId,
@@ -217,8 +272,7 @@ function enrichRow(row, empMap, paymentMap, cutoffMap, cutoff) {
 		employee_code: emp.employee_code || null,
 		role: emp.role || emp.jabatan || null,
 		proof_url: buildProofUrl(row.proof_file || row.proof_path),
-		total_paid: row.type === "pinjaman" ? totalPaid : null,
-		remaining: row.type === "pinjaman" ? remaining : null,
+		...describePayments(row, paymentMap.get(Number(row.id))),
 		cutoff_net: cutoffMap?.get(workerId) ?? 0,
 		cutoff_period: cutoff || null,
 	};
@@ -301,6 +355,7 @@ export const getEmployeeSummary = async (req, res) => {
 					FROM tr_worker_kasbon_payment p
 					JOIN tr_worker_kasbon k ON k.id = p.kasbon_id
 					WHERE k.status = 'disetujui'
+						AND p.status = 'terbayar'
 						AND k.type = 'pinjaman'
 						AND k.worker_id IN (${ph})
 						AND k.submission_date >= ?
@@ -429,7 +484,7 @@ export const getKasbons = async (req, res) => {
 		const [rows] = await safeCleanoxQuery(
 			`
 				SELECT
-					k.id, k.worker_id, k.type, k.submission_date,
+					k.id, k.worker_id, k.type, k.submission_date, k.tenor_count, k.installment_amount, k.payment_method,
 					k.amount_requested, k.amount_approved, k.purpose, k.notes,
 					k.proof_file, k.proof_path, k.status,
 					k.process_note, k.process_by, k.process_by_name, k.process_at,
@@ -443,25 +498,9 @@ export const getKasbons = async (req, res) => {
 			[...params, lm, offset]
 		);
 
-		const paymentMap = new Map();
-		const pinjamanIds = (rows || [])
-			.filter((r) => r.type === "pinjaman" && r.status === "disetujui")
-			.map((r) => Number(r.id));
-		if (pinjamanIds.length) {
-			const ph = pinjamanIds.map(() => "?").join(",");
-			const [payments] = await safeCleanoxQuery(
-				`
-					SELECT kasbon_id, SUM(amount) AS total_paid
-					FROM tr_worker_kasbon_payment
-					WHERE kasbon_id IN (${ph})
-					GROUP BY kasbon_id
-				`,
-				pinjamanIds
-			);
-			(payments || []).forEach((p) =>
-				paymentMap.set(Number(p.kasbon_id), Number(p.total_paid || 0))
-			);
-		}
+		const paymentMap = await getPaymentTotals(
+			(rows || []).filter((r) => r.status === "disetujui").map((r) => Number(r.id))
+		);
 
 		const cutoff = getDefaultCutoff();
 		const allEmpIds = [...new Set((rows || []).map((r) => Number(r.worker_id)))];
@@ -487,6 +526,7 @@ export const getKasbons = async (req, res) => {
 					FROM tr_worker_kasbon_payment p
 					JOIN tr_worker_kasbon k ON k.id = p.kasbon_id
 					WHERE k.status = 'disetujui'
+						AND p.status = 'terbayar'
 						AND k.submission_date BETWEEN ? AND ?
 						AND k.worker_id IN (${ph})
 					GROUP BY k.worker_id
@@ -567,19 +607,16 @@ export const getKasbonDetail = async (req, res) => {
 
 		const [payments] = await safeCleanoxQuery(
 			`
-				SELECT id, payment_date, amount, payment_method, notes, recorded_by, recorded_by_name, created_at
+				SELECT id, installment_no, due_date, status, proof_path, payment_date, amount,
+					payment_method, notes, recorded_by, recorded_by_name, created_at
 				FROM tr_worker_kasbon_payment
 				WHERE kasbon_id = ?
-				ORDER BY payment_date ASC, id ASC
+				ORDER BY installment_no ASC, payment_date ASC, id ASC
 			`,
 			[id]
 		);
 
-		const totalPaid = (payments || []).reduce((s, p) => s + Number(p.amount || 0), 0);
-		const remaining =
-			kasbon.type === "pinjaman" && kasbon.amount_approved != null
-				? Number(kasbon.amount_approved) - totalPaid
-				: null;
+		const paymentTotals = await getPaymentTotals([id]);
 
 		const empMap = await getEmployeeMap([kasbon.worker_id]);
 		const emp = empMap.get(Number(kasbon.worker_id)) || {};
@@ -592,9 +629,8 @@ export const getKasbonDetail = async (req, res) => {
 				employee_code: emp.employee_code || null,
 				role: emp.role || emp.jabatan || null,
 				proof_url: buildProofUrl(kasbon.proof_file || kasbon.proof_path),
-				payments: payments || [],
-				total_paid: totalPaid,
-				remaining,
+				payments: (payments || []).map((p) => ({ ...p, proof_url: buildProofUrl(p.proof_path) })),
+				...describePayments(kasbon, paymentTotals.get(id)),
 			},
 		});
 	} catch (err) {
@@ -606,21 +642,37 @@ export const getKasbonDetail = async (req, res) => {
 // ── POST / - create (admin) ────────────────────────────────────────────────
 export const createKasbon = async (req, res) => {
 	try {
-		const { employee_id, type, submission_date, amount_requested, purpose, notes } = req.body;
+		const { employee_id, type, submission_date, amount_requested, purpose, notes, tenor_count } = req.body;
 
 		if (!employee_id || !type || !submission_date || !amount_requested || !purpose) {
-			return res.status(400).json({ message: "Field wajib tidak lengkap" });
+			return rejectUpload(req, res, 400, "Field wajib tidak lengkap");
 		}
 		if (!ALLOWED_TYPES.has(type)) {
-			return res.status(400).json({ message: "Tipe tidak valid" });
+			return rejectUpload(req, res, 400, "Tipe tidak valid");
 		}
 		if (!toISODateString(submission_date)) {
-			return res.status(400).json({ message: "Format tanggal tidak valid" });
+			return rejectUpload(req, res, 400, "Format tanggal tidak valid");
+		}
+		if (!(Number(amount_requested) > 0)) {
+			return rejectUpload(req, res, 400, "Jumlah pengajuan harus lebih dari 0");
+		}
+		const tenor = resolveTenor(type, tenor_count);
+		if (!tenor) {
+			return rejectUpload(req, res, 400, INVALID_TENOR_MESSAGE);
 		}
 
 		const employee = await assertCleanoxEmployee(employee_id);
 		if (!employee) {
-			return res.status(400).json({ message: "Karyawan Cleanox tidak ditemukan" });
+			return rejectUpload(req, res, 400, "Karyawan Cleanox tidak ditemukan");
+		}
+		const limitError = await checkKasbonLimit({
+			employeeId: employee.employee_id,
+			type,
+			amount: Number(amount_requested),
+			tenor,
+		});
+		if (limitError) {
+			return rejectUpload(req, res, 422, limitError);
 		}
 
 		const proof_file = req.file?.filename || null;
@@ -629,14 +681,15 @@ export const createKasbon = async (req, res) => {
 		const [result] = await safeCleanoxQuery(
 			`
 				INSERT INTO tr_worker_kasbon
-					(worker_id, type, submission_date, amount_requested, purpose, notes, proof_file, proof_path, status)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pengajuan')
+					(worker_id, type, submission_date, amount_requested, tenor_count, purpose, notes, proof_file, proof_path, status)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pengajuan')
 			`,
 			[
 				employee.employee_id,
 				type,
 				submission_date,
 				Number(amount_requested),
+				tenor,
 				purpose,
 				notes || null,
 				proof_file,
@@ -657,7 +710,7 @@ export const updateKasbon = async (req, res) => {
 		const id = toPositiveInt(req.params.id);
 		if (!id) return res.status(400).json({ message: "ID tidak valid" });
 
-		const { employee_id, type, submission_date, amount_requested, purpose, notes, remove_proof } =
+		const { employee_id, type, submission_date, amount_requested, purpose, notes, remove_proof, tenor_count } =
 			req.body;
 
 		const [existingRows] = await safeCleanoxQuery(
@@ -665,22 +718,45 @@ export const updateKasbon = async (req, res) => {
 			[id]
 		);
 		const existing = existingRows?.[0];
-		if (!existing) return res.status(404).json({ message: "Data tidak ditemukan" });
+		if (!existing) return rejectUpload(req, res, 404, "Data tidak ditemukan");
+		if (!PENDING_STATUSES.has(existing.status)) {
+			return rejectUpload(req, res, 422, "Pengajuan yang sudah diputuskan tidak dapat diubah");
+		}
 
 		let workerId = existing.worker_id;
 		if (employee_id) {
 			const employee = await assertCleanoxEmployee(employee_id);
 			if (!employee) {
-				return res.status(400).json({ message: "Karyawan Cleanox tidak ditemukan" });
+				return rejectUpload(req, res, 400, "Karyawan Cleanox tidak ditemukan");
 			}
 			workerId = employee.employee_id;
 		}
 
 		if (type && !ALLOWED_TYPES.has(type)) {
-			return res.status(400).json({ message: "Tipe tidak valid" });
+			return rejectUpload(req, res, 400, "Tipe tidak valid");
 		}
 		if (submission_date && !toISODateString(submission_date)) {
-			return res.status(400).json({ message: "Format tanggal tidak valid" });
+			return rejectUpload(req, res, 400, "Format tanggal tidak valid");
+		}
+
+		const newType = type || existing.type;
+		const newAmount = Number(amount_requested ?? existing.amount_requested);
+		if (!(newAmount > 0)) {
+			return rejectUpload(req, res, 400, "Jumlah pengajuan harus lebih dari 0");
+		}
+		const newTenor = resolveTenor(newType, tenor_count ?? existing.tenor_count);
+		if (!newTenor) {
+			return rejectUpload(req, res, 400, INVALID_TENOR_MESSAGE);
+		}
+		const limitError = await checkKasbonLimit({
+			employeeId: workerId,
+			type: newType,
+			amount: newAmount,
+			tenor: newTenor,
+			excludeId: id,
+		});
+		if (limitError) {
+			return rejectUpload(req, res, 422, limitError);
 		}
 
 		let proof_file = existing.proof_file;
@@ -700,14 +776,15 @@ export const updateKasbon = async (req, res) => {
 			`
 				UPDATE tr_worker_kasbon
 				SET worker_id=?, type=?, submission_date=?,
-						amount_requested=?, purpose=?, notes=?, proof_file=?, proof_path=?
+						amount_requested=?, tenor_count=?, purpose=?, notes=?, proof_file=?, proof_path=?
 				WHERE id=?
 			`,
 			[
 				workerId,
-				type || existing.type,
+				newType,
 				submission_date || existing.submission_date,
-				Number(amount_requested ?? existing.amount_requested),
+				newAmount,
+				newTenor,
 				purpose || existing.purpose,
 				notes !== undefined ? notes || null : existing.notes,
 				proof_file,
@@ -729,7 +806,7 @@ export const updateKasbonStatus = async (req, res) => {
 		const id = toPositiveInt(req.params.id);
 		if (!id) return res.status(400).json({ message: "ID tidak valid" });
 
-		const { status, process_note, approved_note, rejection_note, amount_approved } = req.body;
+		const { status, process_note, approved_note, rejection_note, amount_approved, payment_method } = req.body;
 		const admin = getCurrentUser(req);
 
 		if (!["proses", "disetujui", "ditolak"].includes(status)) {
@@ -742,6 +819,9 @@ export const updateKasbonStatus = async (req, res) => {
 		);
 		const existing = existingRows?.[0];
 		if (!existing) return res.status(404).json({ message: "Data tidak ditemukan" });
+		if (!PENDING_STATUSES.has(existing.status)) {
+			return res.status(422).json({ message: "Pengajuan ini sudah diputuskan" });
+		}
 
 		const now = nowWIB();
 
@@ -755,25 +835,37 @@ export const updateKasbonStatus = async (req, res) => {
 				[process_note || null, admin.id || null, admin.name, now, id]
 			);
 		} else if (status === "disetujui") {
-			if (amount_approved == null || amount_approved === "") {
-				return res.status(400).json({ message: "Jumlah yang disetujui wajib diisi" });
+			if (!SCHEDULE_PAYMENT_METHODS.has(payment_method)) {
+				return res.status(400).json({ message: "Metode bayar wajib dipilih: potong gaji atau bayar langsung" });
 			}
-			await safeCleanoxQuery(
-				`
-					UPDATE tr_worker_kasbon
-					SET status='disetujui', amount_approved=?, approved_note=?,
-							approved_by=?, approved_by_name=?, approved_at=?
-					WHERE id=?
-				`,
-				[
-					Number(amount_approved),
-					approved_note || null,
-					admin.id || null,
-					admin.name,
-					now,
-					id,
-				]
-			);
+			const approved = Number(amount_approved);
+			if (!(approved > 0) || approved > Number(existing.amount_requested)) {
+				return res.status(400).json({ message: "Nominal disetujui harus lebih dari 0 dan tidak melebihi pengajuan" });
+			}
+			const tenor = resolveTenor(existing.type, existing.tenor_count) || 1;
+			const limitError = await checkKasbonLimit({
+				employeeId: existing.worker_id,
+				type: existing.type,
+				amount: approved,
+				tenor,
+				excludeId: id,
+			});
+			if (limitError) return res.status(422).json({ message: limitError });
+
+			const amounts = splitInstallments(approved, tenor);
+			await runCleanoxTransaction(async (connection) => {
+				const [updated] = await connection.query(
+					`
+						UPDATE tr_worker_kasbon
+						SET status='disetujui', amount_approved=?, payment_method=?, installment_amount=?,
+								approved_note=?, approved_by=?, approved_by_name=?, approved_at=?
+						WHERE id=? AND status IN ('pengajuan','proses')
+					`,
+					[approved, payment_method, amounts[0], approved_note || null, admin.id || null, admin.name, now, id]
+				);
+				if (!updated.affectedRows) throw new KasbonRuleError("Pengajuan ini sudah diputuskan");
+				await insertSchedule(connection, { kasbonId: id, amounts, paymentMethod: payment_method });
+			});
 		} else if (status === "ditolak") {
 			await safeCleanoxQuery(
 				`UPDATE tr_worker_kasbon SET status='ditolak', rejection_note=? WHERE id=?`,
@@ -783,6 +875,7 @@ export const updateKasbonStatus = async (req, res) => {
 
 		res.json({ message: `Status berhasil diubah ke ${status}` });
 	} catch (err) {
+		if (err instanceof KasbonRuleError) return res.status(422).json({ message: err.message });
 		console.error("[updateKasbonStatus Cleanox]:", err);
 		res.status(500).json({ message: err.message });
 	}
@@ -841,6 +934,10 @@ export const addPayment = async (req, res) => {
 		if (kasbon.status !== "disetujui") {
 			return res.status(400).json({ message: "Pinjaman belum disetujui" });
 		}
+		const paymentTotals = await getPaymentTotals([kasbon_id]);
+		if (paymentTotals.get(kasbon_id)?.hasSchedule) {
+			return res.status(400).json({ message: "Pinjaman ini punya jadwal cicilan. Gunakan Tandai Lunas pada termin." });
+		}
 
 		await safeCleanoxQuery(
 			`
@@ -876,11 +973,14 @@ export const deletePayment = async (req, res) => {
 		}
 
 		const [paymentRows] = await safeCleanoxQuery(
-			`SELECT id FROM tr_worker_kasbon_payment WHERE id = ? AND kasbon_id = ?`,
+			`SELECT id, installment_no FROM tr_worker_kasbon_payment WHERE id = ? AND kasbon_id = ?`,
 			[payment_id, kasbon_id]
 		);
 		if (!paymentRows?.length) {
 			return res.status(404).json({ message: "Data pembayaran tidak ditemukan" });
+		}
+		if (paymentRows[0].installment_no != null) {
+			return res.status(400).json({ message: "Baris jadwal cicilan tidak dapat dihapus" });
 		}
 
 		await safeCleanoxQuery(`DELETE FROM tr_worker_kasbon_payment WHERE id = ?`, [payment_id]);
@@ -888,5 +988,80 @@ export const deletePayment = async (req, res) => {
 	} catch (err) {
 		console.error("[deletePayment Cleanox Kasbon]:", err);
 		res.status(500).json({ message: err.message });
+	}
+};
+
+// ── GET /:id/limit ─────────────────────────────────────────────────────────
+export const getKasbonLimit = async (req, res) => {
+	try {
+		const id = toPositiveInt(req.params.id);
+		if (!id) return res.status(400).json({ message: "ID tidak valid" });
+
+		const [rows] = await safeCleanoxQuery(`SELECT worker_id FROM tr_worker_kasbon WHERE id = ?`, [id]);
+		if (!rows?.length) return res.status(404).json({ message: "Data tidak ditemukan" });
+
+		res.json({ data: await buildKasbonSummary(rows[0].worker_id, id) });
+	} catch (err) {
+		console.error("[getKasbonLimit Cleanox]:", err);
+		res.status(500).json({ message: err.message });
+	}
+};
+
+// ── PUT /:id/payment/:paymentId/paid ───────────────────────────────────────
+// Bayar sebagian menyisakan baris 'belum' dengan nomor termin yang sama.
+export const markInstallmentPaid = async (req, res) => {
+	const kasbonId = toPositiveInt(req.params.id);
+	const paymentId = toPositiveInt(req.params.paymentId);
+	const paid = Math.round(Number(req.body.amount));
+	if (!kasbonId || !paymentId) return rejectUpload(req, res, 400, "ID tidak valid");
+	if (!req.file) return res.status(422).json({ message: "Bukti pembayaran wajib dilampirkan" });
+	if (!(paid > 0)) return rejectUpload(req, res, 422, "Nominal bayar harus lebih dari 0");
+
+	const admin = getCurrentUser(req);
+	try {
+		const scheduled = await runCleanoxTransaction(async (connection) => {
+			const [rows] = await connection.query(
+				`
+					SELECT p.amount, p.installment_no, p.payment_date, p.due_date, p.payment_method
+					FROM tr_worker_kasbon_payment p
+					JOIN tr_worker_kasbon k ON k.id = p.kasbon_id
+					WHERE p.id = ? AND p.kasbon_id = ? AND k.status = 'disetujui' AND p.status = 'belum'
+					FOR UPDATE
+				`,
+				[paymentId, kasbonId]
+			);
+			const row = rows[0];
+			if (!row) throw new KasbonRuleError("Jadwal tidak ditemukan atau sudah lunas");
+			const due = Math.round(Number(row.amount) || 0);
+			if (paid > due) throw new KasbonRuleError("Nominal bayar tidak boleh melebihi sisa jadwal ini");
+
+			await connection.query(
+				`
+					UPDATE tr_worker_kasbon_payment
+					SET amount = ?, status = 'terbayar', paid_at = ?, recorded_by = ?, recorded_by_name = ?, proof_path = ?
+					WHERE id = ?
+				`,
+				[paid, nowWIB(), admin.id || null, admin.name, proofPathFromFilename(req.file.filename), paymentId]
+			);
+			if (paid < due) {
+				await connection.query(
+					`
+						INSERT INTO tr_worker_kasbon_payment
+							(kasbon_id, installment_no, payment_date, due_date, amount, payment_method, status, notes)
+						VALUES (?, ?, ?, ?, ?, ?, 'belum', 'Sisa belum terbayar')
+					`,
+					[kasbonId, row.installment_no, row.payment_date, row.due_date, due - paid, row.payment_method]
+				);
+			}
+			return due;
+		});
+
+		res.json({
+			message: paid < scheduled ? "Sebagian pembayaran dicatat. Sisanya tetap belum lunas." : "Pembayaran dicatat lunas",
+		});
+	} catch (err) {
+		if (err instanceof KasbonRuleError) return rejectUpload(req, res, 422, err.message);
+		console.error("[markInstallmentPaid Cleanox Kasbon]:", err);
+		return rejectUpload(req, res, 500, err.message);
 	}
 };
