@@ -1,9 +1,13 @@
 import { safeQuery, safeCleanoxQuery } from "../../db/pool.js";
 import { getCleanoxProduksiRoleMap } from "./utils/cleanoxProduksiEmployees.js";
+import { nowWIB } from "../../utils/timeWIB.js";
 
 const CLEANOX_COMPANY_ID = 3;
 const ALLOWED_TYPES = new Set(["checkout", "pengajuan"]);
-const ALLOWED_STATUSES = new Set(["aktif", "selesai"]);
+const ALLOWED_STATUSES = new Set(["pengajuan", "disetujui", "ditolak", "aktif", "selesai"]);
+const DECISION_STATUSES = new Set(["disetujui", "ditolak"]);
+const CLEANOX_MODULE_PATH = "/cleanox-management-system";
+const MAX_NOTE_LENGTH = 1000;
 
 function toISODateString(value) {
 	return /^\d{4}-\d{2}-\d{2}$/.test(value || "") ? value : null;
@@ -108,6 +112,9 @@ function mapRecord(row, emp = {}) {
 		description: row.description,
 		status: row.status,
 		attendance_id: row.attendance_id,
+		rejection_note: row.rejection_note,
+		approved_by_name: row.approved_by_name,
+		approved_at: row.approved_at,
 		created_at: row.created_at,
 		updated_at: row.updated_at,
 	};
@@ -125,7 +132,7 @@ export const listOvertime = async (req, res) => {
 
 		const statusFilter = String(req.query.status || "").toLowerCase();
 		if (statusFilter && !ALLOWED_STATUSES.has(statusFilter)) {
-			return res.status(400).json({ message: "Status tidak valid. Gunakan: aktif, selesai" });
+			return res.status(400).json({ message: "Status tidak valid" });
 		}
 
 		const page = Math.max(1, toPositiveInt(req.query.page) || 1);
@@ -174,7 +181,7 @@ export const listOvertime = async (req, res) => {
 				return res.json({
 					records: [],
 					pagination: { page, limit, total: 0, totalPages: 1 },
-					summary: { total: 0, total_minutes: 0, aktif: 0, selesai: 0 },
+					summary: { total: 0, total_minutes: 0, pengajuan: 0 },
 				});
 			}
 			where.push(`o.worker_id IN (${workerIdFilter.map(() => "?").join(",")})`);
@@ -202,6 +209,9 @@ export const listOvertime = async (req, res) => {
 					o.description,
 					o.status,
 					o.attendance_id,
+					o.rejection_note,
+					o.approved_by_name,
+					o.approved_at,
 					o.created_at,
 					o.updated_at
 				FROM tr_worker_overtime o
@@ -222,11 +232,10 @@ export const listOvertime = async (req, res) => {
 			`
 				SELECT
 					COUNT(*) AS total,
-					SUM(CASE WHEN o.status = 'aktif' THEN 1 ELSE 0 END) AS aktif,
-					SUM(CASE WHEN o.status = 'selesai' THEN 1 ELSE 0 END) AS selesai,
+					SUM(CASE WHEN o.status = 'pengajuan' THEN 1 ELSE 0 END) AS pengajuan,
 					SUM(
 						CASE
-							WHEN o.end_at IS NOT NULL AND o.start_at IS NOT NULL AND o.end_at > o.start_at
+							WHEN o.status <> 'ditolak' AND o.end_at > o.start_at
 							THEN TIMESTAMPDIFF(MINUTE, o.start_at, o.end_at)
 							ELSE 0
 						END
@@ -239,8 +248,7 @@ export const listOvertime = async (req, res) => {
 
 		const summary = {
 			total: Number(summaryRows?.[0]?.total || 0),
-			aktif: Number(summaryRows?.[0]?.aktif || 0),
-			selesai: Number(summaryRows?.[0]?.selesai || 0),
+			pengajuan: Number(summaryRows?.[0]?.pengajuan || 0),
 			total_minutes: Number(summaryRows?.[0]?.total_minutes || 0),
 		};
 
@@ -272,6 +280,9 @@ export const getOvertimeById = async (req, res) => {
 					o.description,
 					o.status,
 					o.attendance_id,
+					o.rejection_note,
+					o.approved_by_name,
+					o.approved_at,
 					o.created_at,
 					o.updated_at
 				FROM tr_worker_overtime o
@@ -291,5 +302,57 @@ export const getOvertimeById = async (req, res) => {
 	} catch (err) {
 		console.error("[getOvertimeById Cleanox] Error:", err);
 		return res.status(500).json({ message: "Gagal mengambil detail lembur Cleanox" });
+	}
+};
+
+// Pemutus harus punya role yang boleh membuka modul Cleanox; dicek di server, bukan hanya di tampilan.
+async function findCleanoxDecider(userId) {
+	const [users] = await safeQuery("SELECT role, name FROM users WHERE id = ?", [userId]);
+	const user = users?.[0];
+	if (!user) return null;
+
+	const [apps] = await safeQuery("SELECT authorization FROM mst_apps WHERE href = ? AND is_active = 1", [
+		CLEANOX_MODULE_PATH,
+	]);
+	const allowedRoles = String(apps?.[0]?.authorization || "").split(",").map((role) => role.trim());
+	return allowedRoles.includes(user.role) ? user : null;
+}
+
+export const updateOvertimeStatus = async (req, res) => {
+	try {
+		const id = toPositiveInt(req.params.id);
+		if (!id) return res.status(400).json({ message: "ID tidak valid" });
+
+		const status = String(req.body?.status || "");
+		if (!DECISION_STATUSES.has(status)) return res.status(400).json({ message: "Status tidak valid" });
+
+		const note = String(req.body?.note || "").trim().slice(0, MAX_NOTE_LENGTH);
+		if (status === "ditolak" && !note) return res.status(400).json({ message: "Alasan penolakan wajib diisi" });
+
+		const decider = await findCleanoxDecider(req.session.userId);
+		if (!decider) return res.status(403).json({ message: "Anda tidak berhak memutuskan lembur Cleanox" });
+
+		const [result] = await safeCleanoxQuery(
+			`
+				UPDATE tr_worker_overtime
+				SET status = ?, rejection_note = ?, approved_by = ?, approved_by_name = ?, approved_at = ?, updated_at = ?
+				WHERE id = ? AND status = 'pengajuan'
+			`,
+			[
+				status,
+				status === "ditolak" ? note : null,
+				req.session.employeeId || null,
+				decider.name,
+				nowWIB(),
+				nowWIB(),
+				id,
+			]
+		);
+		if (!result.affectedRows) return res.status(422).json({ message: "Lembur ini sudah diputuskan" });
+
+		return res.json({ message: status === "disetujui" ? "Lembur disetujui" : "Lembur ditolak" });
+	} catch (err) {
+		console.error("[updateOvertimeStatus Cleanox] Error:", err);
+		return res.status(500).json({ message: "Gagal menyimpan keputusan lembur" });
 	}
 };
