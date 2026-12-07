@@ -10,6 +10,7 @@ import cors from "cors";
 import cookieParser from "cookie-parser";
 import session from "express-session";
 import MySQLStore from "express-mysql-session";
+import { activityLogger } from "./middleware/activityLog.js";
 import cron from "node-cron";
 
 import { pool, startDbPing, safeQuery } from "./db/pool.js";
@@ -103,9 +104,9 @@ import customerAgingCleanoxRoutes from "./routes/Cleanox/customerAgingCleanoxRou
 import masterAgingServicesRoutes from "./routes/Cleanox/masterAgingServicesRoutes.js";
 import crossSellCleanoxRoutes from "./routes/Cleanox/crossSellCleanoxRoutes.js";
 import employeeWaschenRoutes from "./routes/MyWaschen/HRIS/employeeWaschenRoutes.js";
-import customerRoutes from "./routes/MyWaschen/Transaction/CustomerRoutes.js";
-import membershipWaschenRoutes from "./routes/MyWaschen/HRIS/MembershipRoutes.js";
-import dashboardWaschenRoutes from "./routes/MyWaschen/Transaction/DashboardRoutes.js";
+import customerRoutes from "./routes/MyWaschen/Customers/CustomerRoutes.js";
+import membershipWaschenRoutes from "./routes/MyWaschen/Customers/MembershipRoutes.js";
+import dashboardWaschenRoutes from "./routes/MyWaschen/Dashboard/DashboardRoutes.js";
 import categoryServicesRoutes from "./routes/MyWaschen/MasterData/CategoryServicesRoutes.js";
 import servicesWaschenRoutes from "./routes/MyWaschen/MasterData/ServicesRoutes.js";
 import serviceSpeedRoutes from "./routes/MyWaschen/MasterData/ServiceSpeedRoutes.js";
@@ -125,6 +126,7 @@ import outletWaschenRoutes from "./routes/MyWaschen/MasterData/OutletRoutes.js";
 import targetWaschenRoutes from "./routes/MyWaschen/MasterData/TargetRoutes.js";
 import historyWaschenRoutes from "./routes/MyWaschen/Transaction/HistoryRoutes.js";
 import pettyCashRoutes from "./routes/MyWaschen/Transaction/PettyCashRoutes.js";
+import depositRequestRoutes from "./routes/MyWaschen/Customers/DepositRequestRoutes.js";
 import { getCutoffYears } from "./controllers/MyWaschen/utils/CutoffYearsController.js";
 import { requireAuth as requireAuthCutoffYears } from "./middleware/auth.js";
 import dailyReportRoutes from "./routes/MyWaschen/Transaction/DailyRoutes.js";
@@ -284,6 +286,9 @@ app.use(
     },
   })
 );
+
+// Log aktivitas semua perubahan data (siapa, kapan, apa) -> tr_activity_log
+app.use(activityLogger);
 
 // =========================
 // Static assets (DEV vs PROD)
@@ -488,6 +493,7 @@ app.use("/waschen/outlets", outletWaschenRoutes);
 app.use("/waschen/targets", targetWaschenRoutes);
 app.use("/waschen/transactions", historyWaschenRoutes);
 app.use("/waschen/petty-cash", pettyCashRoutes);
+app.use("/waschen/deposit-requests", depositRequestRoutes);
 app.use("/waschen/daily-report", dailyReportRoutes);
 app.use("/waschen/printer-settings", printerSettingsRoutes);
 app.use("/waschen/inventory/dashboard", dashboardInventoryRoutes);

@@ -125,7 +125,8 @@ async function assertRoom(conn, hospitalId, roomId) {
 
 async function lockLinen(conn, hospitalId, hospitalLinenId) {
   const [rows] = await conn.query(
-    `SELECT id, hospital_linen_name, stock_in_rs, stock_in_ikm, ownership_type, is_active, is_commercial
+    `SELECT id, COALESCE(NULLIF(hospital_linen_name, ''), (SELECT l.linen_name FROM mst_linen l WHERE l.id = mst_hospital_linen.linen_id)) AS hospital_linen_name,
+            stock_in_rs, stock_in_ikm, ownership_type, is_active, is_commercial
      FROM mst_hospital_linen
      WHERE id = ? AND hospital_id = ?
      FOR UPDATE`,
@@ -609,13 +610,15 @@ export const updateBast = async (req, res) => {
       const oldRoom = header.room_id ? Number(header.room_id) : null;
       const oldLines = await readDetails(conn, id);
       const before = bastSnap(header, oldLines);
+      // Stok hanya diubah sebesar SELISIH isian baru vs lama per linen+ruangan. Dulu seluruh isian lama dibatalkan
+      // dulu, sehingga BAST lama tidak bisa disimpan ulang (mis. hanya isi TTD) bila stok ruangannya sudah terpakai.
+      const oldNet = new Map();
       for (const line of oldLines) {
-        await applyDelta(conn, {
-          hospitalId,
-          hospitalLinenId: Number(line.hospital_linen_id),
-          roomId: storedRoom(line, oldRoom),
-          delta: Number(line.qty_penarikan) - Number(line.qty_pengiriman),
-        });
+        const roomId = storedRoom(line, oldRoom);
+        const key = `${Number(line.hospital_linen_id)}:${roomId || 0}`;
+        const entry = oldNet.get(key) || { hospitalLinenId: Number(line.hospital_linen_id), roomId, net: 0 };
+        entry.net += Number(line.qty_pengiriman) - Number(line.qty_penarikan);
+        oldNet.set(key, entry);
       }
       const signatureSender = parseSignature(req.body.signature_sender, "Tanda tangan pihak kedua", false);
       const signatureReceiver = parseSignature(req.body.signature_receiver, "Tanda tangan pihak pertama", false);
@@ -632,19 +635,33 @@ export const updateBast = async (req, res) => {
         [docRoom, dateTime, parties.senderName, parties.senderPosition, parties.receiverName, parties.receiverPosition, parties.gaHeadName, parties.gaHeadPosition, parties.receiverName, signatureSender, signatureReceiver, signatureGa, signatureReceiver, id]
       );
       const [keptSpecs] = await conn.query(
-        "SELECT hospital_linen_id, room_id, ukuran, bahan, warna FROM tr_bast_linen_sewa_detail WHERE bast_id = ?",
+        "SELECT hospital_linen_id, room_id, stock_before, ukuran, bahan, warna FROM tr_bast_linen_sewa_detail WHERE bast_id = ?",
         [id]
       );
       const specByLine = new Map(keptSpecs.map((row) => [`${row.hospital_linen_id}:${row.room_id || 0}`, row]));
       await conn.query("DELETE FROM tr_bast_linen_sewa_detail WHERE bast_id = ?", [id]);
+      const newNet = new Map(lines.map((line) => [
+        `${line.hospital_linen_id}:${line.room_id || 0}`,
+        { hospitalLinenId: line.hospital_linen_id, roomId: line.room_id, net: line.qty_pengiriman - line.qty_penarikan },
+      ]));
+      const changes = [...new Set([...oldNet.keys(), ...newNet.keys()])]
+        .map((key) => {
+          const o = oldNet.get(key);
+          const n = newNet.get(key);
+          return { key, hospitalLinenId: (n || o).hospitalLinenId, roomId: (n || o).roomId, delta: (n ? n.net : 0) - (o ? o.net : 0) };
+        })
+        .filter((c) => c.delta !== 0)
+        .sort((a, b) => b.delta - a.delta); // tambahan dulu, baru pengurangan
+      const stockBeforeByKey = new Map();
+      for (const c of changes) {
+        const base = await applyDelta(conn, { hospitalId, hospitalLinenId: c.hospitalLinenId, roomId: c.roomId, delta: c.delta });
+        // stok sebelum BAST ini = stok sekarang dikurangi kontribusi isian lama
+        stockBeforeByKey.set(c.key, base - (oldNet.get(c.key)?.net || 0));
+      }
       for (const line of lines) {
-        const stockBefore = await applyDelta(conn, {
-          hospitalId,
-          hospitalLinenId: line.hospital_linen_id,
-          roomId: line.room_id,
-          delta: line.qty_pengiriman - line.qty_penarikan,
-        });
-        const spec = specByLine.get(`${line.hospital_linen_id}:${line.room_id || 0}`) || {};
+        const key = `${line.hospital_linen_id}:${line.room_id || 0}`;
+        const spec = specByLine.get(key) || {};
+        const stockBefore = stockBeforeByKey.has(key) ? stockBeforeByKey.get(key) : (spec.stock_before ?? null);
         await conn.query(
           `INSERT INTO tr_bast_linen_sewa_detail
            (bast_id, hospital_linen_id, room_id, stock_before, qty_pengiriman, qty_penarikan, notes, ukuran, bahan, warna)

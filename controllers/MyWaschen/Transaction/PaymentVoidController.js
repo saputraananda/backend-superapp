@@ -1,5 +1,6 @@
 import { safeMyWaschenQuery, safeQuery, myWaschenPool } from "../../../db/pool.js";
 import { posFileUrl } from "../utils/waschenPosUpload.js";
+import { insertDepositMutation, walletFromMethod } from "../utils/wallet.js";
 
 /**
  * Request Hapus Pelunasan (tr_payment_void_request) — diajukan kasir POS, diputuskan di SuperApp.
@@ -14,7 +15,8 @@ import { posFileUrl } from "../utils/waschenPosUpload.js";
  */
 
 const num = (v) => Number(v) || 0;
-const isMemberBalance = (method) => /saldo/i.test(String(method || ""));
+// Potong Saldo Member / Deposit / Kompensasi / Partnership / KOL
+const isMemberBalance = (method) => walletFromMethod(method) !== null;
 const REVENUE_TYPES = "('DP','Lunas','Pelunasan')";
 
 function resolvePaymentStatus(paid, total) {
@@ -215,13 +217,18 @@ export const approvePaymentVoid = async (req, res) => {
       const before = num(cust?.deposit_balance);
       const after = before + amount;
       await conn.query("UPDATE mst_customer SET deposit_balance = ?, updated_at = NOW() WHERE id = ?", [after, order.customer_id]);
-      const [dep] = await conn.query(
-        `INSERT INTO tr_customer_deposit
-         (customer_id, order_id, outlet_id, cashier_employee_id, type, amount, balance_before, balance_after, payment_method, notes)
-         VALUES (?, ?, ?, ?, 'Refund', ?, ?, ?, ?, ?)`,
-        [order.customer_id, order.id, order.outlet_id, employee.employee_id, amount, before, after, v.payment_method,
-          `Pengembalian saldo — hapus pelunasan nota ${order.order_no}`]
-      );
+      const dep = await insertDepositMutation(conn, {
+        customer_id: order.customer_id,
+        order_id: order.id,
+        outlet_id: order.outlet_id,
+        cashier_employee_id: employee.employee_id,
+        type: "Refund",
+        amount,
+        balance_before: before,
+        balance_after: after,
+        payment_method: v.payment_method,
+        notes: `Pengembalian saldo — hapus pelunasan nota ${order.order_no}`,
+      }, walletFromMethod(v.payment_method));
       depositMutationId = dep.insertId;
     }
 
@@ -235,7 +242,7 @@ export const approvePaymentVoid = async (req, res) => {
 
     res.json({
       success: true,
-      message: `Pelunasan nota ${order.order_no} dihapus — status bayar sekarang ${newStatus === "Outstanding" ? "Belum Bayar" : newStatus}${depositMutationId ? ", saldo member dikembalikan" : ""}`,
+      message: `Pelunasan nota ${order.order_no} dihapus — status bayar sekarang ${newStatus === "Outstanding" ? "Belum Bayar" : newStatus}${depositMutationId ? `, saldo ${walletFromMethod(v.payment_method) || "member"} dikembalikan` : ""}`,
       data: { orderNo: order.order_no, paidAmount: newPaid, paymentStatus: newStatus, depositRestored: Boolean(depositMutationId) },
     });
   } catch (err) {

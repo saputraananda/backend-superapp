@@ -8,7 +8,7 @@ import {
   createCustomer,
   updateCustomer,
   deleteCustomer,
-} from "../../../controllers/MyWaschen/Transaction/CustomerController.js";
+} from "../../../controllers/MyWaschen/Customers/CustomerController.js";
 
 const router = express.Router();
 

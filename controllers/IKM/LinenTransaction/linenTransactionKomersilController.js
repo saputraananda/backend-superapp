@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { safeIKMQuery, safeQuery } from "../../../db/pool.js";
+import { attachDraftFlags, getKurangKirimDraft } from "./kurangKirimDraft.js";
 import { pushKomersilBersihToParent, komersilMeasure } from "./komersilSync.js";
 
 const PARENT_SIG_FIELDS = [
@@ -119,6 +120,7 @@ export const getLinenTransactions = async (req, res) => {
     `;
 
     const [rows] = await safeIKMQuery(fetchSql, [...selectParams, lm, offset]);
+    await attachDraftFlags(rows, "komersil");
 
     if (rows.length) {
       const employeeIds = [...new Set(rows.flatMap(r => [r.user_pickup, r.user_delivery]).filter(Boolean))];
@@ -364,7 +366,8 @@ export const getLinenTransactionById = async (req, res) => {
           };
         }),
         auditLogs: enrichedLogs,
-        kurangKirimDeliveries: enrichedDeliveries
+        kurangKirimDeliveries: enrichedDeliveries,
+        kurangKirimDraft: await getKurangKirimDraft(id, "komersil")
       }
     });
 

@@ -6,6 +6,29 @@ const hospitalNotFound = (hospitalId) => `Data linen RS tidak ditemukan`;
 
 const DEFAULT_UNIT_ID = 2; // PCS
 
+// Catat perubahan stok ruangan dari Master Linen (angka lama -> baru + siapa) ke tr_unit_activity_log,
+// sama seperti log di Linen Monitoring System. Ruangan yang dihapus dicatat menjadi 0.
+const logMasterRoomStock = async (hospitalLinenId, before, rooms, actor) => {
+  try {
+    const oldMap = new Map(before.map(r => [Number(r.room_id), Number(r.stock_in_rs) || 0]));
+    const newMap = new Map(rooms.map(r => [Number(r.room_id), Number(r.stock_in_rs) || 0]));
+    const name = String(actor || 'SuperApp').slice(0, 150);
+    const values = [];
+    for (const roomId of new Set([...oldMap.keys(), ...newMap.keys()])) {
+      const oldValue = oldMap.get(roomId) ?? 0;
+      const newValue = newMap.get(roomId) ?? 0;
+      if (oldValue !== newValue) values.push([hospitalLinenId, roomId, name, 'SUPERAPP_STOK_RUANGAN', oldValue, newValue]);
+    }
+    if (!values.length) return;
+    await safeIKMQuery(
+      `INSERT INTO tr_unit_activity_log (hospital_linen_id, room_id, nurse_name, action_type, old_value, new_value) VALUES ?`,
+      [values]
+    );
+  } catch (err) {
+    console.error('[hospitalLinen] gagal mencatat perubahan stok:', err.message);
+  }
+};
+
 // unit_id = sumber kebenaran; kolom `unit` (varchar) tetap disinkronkan
 // karena Linen Monitoring System masih membacanya sebagai string.
 const resolveUnit = async (unitId) => {
@@ -265,6 +288,9 @@ export const update = async (req, res) => {
     // Update room stocks: upsert per ruangan supaya Terpakai, DU, dan hasil SO yang dicatat perawat
     // tidak ikut ter-reset ke 0. Hanya ruangan yang dihapus dari daftar yang dibuang.
     const rsRooms = (Array.isArray(room_stocks) ? room_stocks : []).filter(r => r.room_id);
+    const [roomsBefore] = await safeIKMQuery(
+      `SELECT room_id, stock_in_rs FROM mst_hospital_linen_rooms WHERE hospital_linen_id = ?`, [id]
+    );
     for (const r of rsRooms) {
       await safeIKMQuery(
         `INSERT INTO mst_hospital_linen_rooms (hospital_linen_id, room_id, stock_in_rs) VALUES (?, ?, ?)
@@ -280,6 +306,7 @@ export const update = async (req, res) => {
     } else {
       await safeIKMQuery(`DELETE FROM mst_hospital_linen_rooms WHERE hospital_linen_id = ?`, [id]);
     }
+    await logMasterRoomStock(id, roomsBefore, rsRooms, req.session?.userName);
 
     // Update IKM room stocks (upsert, sama seperti ruangan RS)
     const ikmRooms = (Array.isArray(ikm_room_stocks) ? ikm_room_stocks : []).filter(r => r.room_ikm_id);

@@ -230,7 +230,8 @@ export const getKasbonMonitor = async (req, res) => {
       params,
     );
 
-    const cutoffEnd = currentCutoff().end;
+    // Samakan dengan reservedAmount (modal): termin cutoff lalu dianggap sudah dipotong gaji
+    const { start: cutoffStart, end: cutoffEnd } = currentCutoff();
     const [pending] = await safeMyWaschenQuery(
       `SELECT employee_id, type, COALESCE(SUM(
           CASE WHEN type = 'pinjaman'
@@ -246,9 +247,9 @@ export const getKasbonMonitor = async (req, res) => {
        FROM tr_kasbon_payment p
        JOIN tr_kasbon k ON k.id = p.kasbon_id
        WHERE k.status = 'disetujui' AND p.status = 'belum'
-         AND (k.type <> 'pinjaman' OR p.due_date <= ?)
+         AND p.due_date >= ? AND (k.type <> 'pinjaman' OR p.due_date <= ?)
        GROUP BY k.employee_id, k.type`,
-      [cutoffEnd],
+      [cutoffStart, cutoffEnd],
     );
     const [legacy] = await safeMyWaschenQuery(
       `SELECT k.employee_id, k.type, COALESCE(SUM(

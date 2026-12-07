@@ -1,6 +1,8 @@
 import { safeMyWaschenQuery, safeQuery, myWaschenPool } from "../../../db/pool.js";
 import { buildProduksiPhotoUrl } from "../HRIS/hrisAssetHelpers.js";
 import { attachQueueNo } from "../utils/queueNo.js";
+import { NON_REVENUE_SQL } from "../utils/revenue.js";
+import { insertDepositMutation, walletFromMethod } from "../utils/wallet.js";
 import { getMemberNotaInfo } from "../utils/memberNota.js";
 import { loadItemPhotos } from "../utils/itemPhotos.js";
 import { fetchSmartlinkWorkLog, groupSmartlinkWork, isSmartlinkTransaction, smartlinkEmployeeIds } from "../utils/smartlinkWorkLog.js";
@@ -143,6 +145,7 @@ function mapTransactionRow(row) {
     deleteAttachmentUrl: posFileUrl(row.delete_attachment_url),
     deleteRequestedByName: row.delete_requested_by_name || null,
     refundPendingCount: num(row.refund_pending_count),
+    isCompliment: Number(row.is_compliment) === 1,
     itemCount: num(row.item_count),
   };
 }
@@ -225,7 +228,13 @@ const TXN_SELECT = `
          ss.name AS speed_name,
          pf.name AS parfume_name,
          (SELECT COUNT(*) FROM tr_transaction_detail td WHERE td.transaction_id = t.id) AS item_count,
-         (SELECT COUNT(*) FROM tr_transaction_refund rf WHERE rf.transaction_id = t.id AND rf.status = 'Pending') AS refund_pending_count
+         (SELECT COUNT(*) FROM tr_transaction_refund rf WHERE rf.transaction_id = t.id AND rf.status = 'Pending') AS refund_pending_count,
+         -- Compliment: dibayar Potong Saldo Kompensasi/Partnership/KOL (tidak masuk revenue)
+         (${NON_REVENUE_SQL("t.payment_method")} OR EXISTS (
+            SELECT 1 FROM tr_payment_log pcm
+            WHERE pcm.transaction_id = t.id AND pcm.log_type IN ('DP','Lunas','Pelunasan') AND pcm.amount > 0
+              AND ${NON_REVENUE_SQL("pcm.payment_method")}
+         )) AS is_compliment
   FROM tr_transaction t
   LEFT JOIN mst_customer c ON c.id = t.customer_id
   LEFT JOIN mst_outlet o ON o.id = t.outlet_id
@@ -280,12 +289,29 @@ export const getTransactions = async (req, res) => {
       where.push("t.is_delete_requested = 0");
     }
 
+    // Pencarian:
+    // - Nomor nota lengkap (mis. WVU240305113448569) → cari persis lewat indeks unik order_no (±10 ms).
+    //   LIKE '%…%' memindai seluruh nota (±121 rb baris, ~1 detik × 2 query) dan paling lambat justru
+    //   untuk nota yang hanya ada satu.
+    // - Selain itu / nota tidak ketemu persis → LIKE di nota + nama / HP / kode pelanggan.
+    // barcode selalu = order_no (dicek prod 2026-11-30), jadi tidak dicari terpisah.
+    let searchNeedsCustomer = false;
     if (search) {
-      where.push(
-        `(t.order_no LIKE ? OR t.barcode LIKE ? OR c.name LIKE ? OR c.phone LIKE ? OR c.customer_code LIKE ?)`
-      );
-      const like = `%${search}%`;
-      params.push(like, like, like, like, like);
+      const compact = search.replace(/\s+/g, "");
+      let exactNota = false;
+      if (/^[A-Za-z]{2,}\d{6,}$/.test(compact)) {
+        const [hit] = await safeMyWaschenQuery("SELECT id FROM tr_transaction WHERE order_no = ? LIMIT 1", [compact]);
+        exactNota = hit.length > 0;
+      }
+      if (exactNota) {
+        where.push("t.order_no = ?");
+        params.push(compact);
+      } else {
+        where.push(`(t.order_no LIKE ? OR c.name LIKE ? OR c.phone LIKE ? OR c.customer_code LIKE ?)`);
+        const like = `%${search}%`;
+        params.push(like, like, like, like);
+        searchNeedsCustomer = true;
+      }
     }
     if (outletId) {
       where.push("t.outlet_id = ?");
@@ -341,7 +367,7 @@ export const getTransactions = async (req, res) => {
     let tabCounts = null;
     if (paged) {
       // Kolom customer hanya dibutuhkan WHERE saat mencari; tanpa join hitungan ~4x lebih cepat.
-      const countFrom = `FROM tr_transaction t${search ? " LEFT JOIN mst_customer c ON c.id = t.customer_id" : ""}`;
+      const countFrom = `FROM tr_transaction t${searchNeedsCustomer ? " LEFT JOIN mst_customer c ON c.id = t.customer_id" : ""}`;
       const bandSums = Object.entries(WORK_TAB_COUNT_KEYS)
         .map(([key, sql]) => `SUM(CASE WHEN ${sql} THEN 1 ELSE 0 END) AS \`${key}\``)
         .join(", ");
@@ -430,6 +456,89 @@ export const getTransactions = async (req, res) => {
   }
 };
 
+/**
+ * POST /waschen/transactions/export-detail { ids: number[] } — sheet "Detail" Download Excel.
+ * Satu baris per item + petugas/waktu tahap terakhir per stage (QC ulang menimpa, sama dengan detail nota).
+ */
+export const getTransactionsExportDetail = async (req, res) => {
+  try {
+    const ids = [...new Set((req.body?.ids || []).map(Number).filter((n) => n > 0))];
+    if (!ids.length) return res.json({ success: true, data: [] });
+    if (ids.length > 1000) {
+      return res.status(400).json({ success: false, message: "Maksimal 1000 nota per permintaan" });
+    }
+    const ph = ids.map(() => "?").join(",");
+    const [[details], [progressRows]] = await Promise.all([
+      safeMyWaschenQuery(
+        `SELECT td.id, td.transaction_id, td.service_name, s.code AS service_code, td.qty, td.unit, td.unit_price, td.subtotal,
+                td.item_work_status, td.brand, td.color, td.condition_notes, td.has_finding, td.finding_note,
+                COALESCE(ml.name, CASE WHEN td.laundry_method_id = 2 THEN 'Dry Clean' ELSE 'Wet Clean' END) AS laundry_method_name,
+                COALESCE(po.full_name, po.name) AS production_outlet_name,
+                td.production_assigned_at, td.production_assigned_by
+         FROM tr_transaction_detail td
+         LEFT JOIN mst_service s ON s.id = td.service_id
+         LEFT JOIN mst_method_laundry ml ON ml.id = td.laundry_method_id
+         LEFT JOIN mst_outlet po ON po.id = td.production_outlet_id
+         WHERE td.transaction_id IN (${ph})
+         ORDER BY td.transaction_id ASC, td.id ASC`,
+        ids
+      ),
+      safeMyWaschenQuery(
+        `SELECT id, transaction_detail_id, stage, employee_id, employee_name, status, qc_status, completed_at
+         FROM tr_item_progress
+         WHERE transaction_id IN (${ph})
+         ORDER BY completed_at ASC, id ASC`,
+        ids
+      ),
+    ]);
+
+    const empMap = await fetchEmployeeNameMap([
+      ...progressRows.filter((p) => !p.employee_name).map((p) => p.employee_id),
+      ...details.map((d) => d.production_assigned_by),
+    ]);
+    const stagesByDetail = {};
+    for (const p of progressRows) {
+      const stages = (stagesByDetail[p.transaction_detail_id] ||= {});
+      const prev = stages[p.stage];
+      stages[p.stage] = {
+        employee_name: p.employee_name || empMap[p.employee_id] || null,
+        completed_at: p.completed_at,
+        skipped: p.status === "skipped",
+        qc_status: p.qc_status || null,
+        count: (prev?.count || 0) + 1,
+      };
+    }
+
+    const data = details.map((d) => ({
+      id: d.id,
+      transactionId: d.transaction_id,
+      serviceName: d.service_name,
+      serviceCode: d.service_code,
+      laundryMethod: d.laundry_method_name,
+      qty: num(d.qty),
+      unit: d.unit,
+      unitPrice: num(d.unit_price),
+      subtotal: num(d.subtotal),
+      itemWorkStatus: d.item_work_status,
+      brand: d.brand,
+      color: d.color,
+      conditionNotes: d.condition_notes,
+      findingNote: Number(d.has_finding) === 1 ? d.finding_note || "Ada temuan" : null,
+      productionOutlet: d.production_outlet_name,
+      // Distribusi Drop Point: kapan & oleh siapa item dibagi ke cabang produksi
+      productionAssignedAt: d.production_outlet_name ? d.production_assigned_at : null,
+      productionAssignedBy: d.production_outlet_name
+        ? (d.production_assigned_by ? empMap[d.production_assigned_by] || `Karyawan #${d.production_assigned_by}` : "Tidak tercatat")
+        : null,
+      stages: stagesByDetail[d.id] || {},
+    }));
+    res.json({ success: true, data });
+  } catch (err) {
+    console.error("getTransactionsExportDetail error:", err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
 /** GET /waschen/transactions/:id/member-info — blok member di cetak nota (null = bukan member) */
 export const getTransactionMemberInfo = async (req, res) => {
   try {
@@ -459,10 +568,12 @@ export const getTransactionById = async (req, res) => {
       safeMyWaschenQuery(
         `SELECT td.*, s.code AS service_code,
                 COALESCE(ml.name, CASE WHEN td.laundry_method_id = 2 THEN 'Dry Clean' ELSE 'Wet Clean' END) AS laundry_method_name,
-                COALESCE(ml.code, CASE WHEN td.laundry_method_id = 2 THEN 'DC' ELSE 'WC' END) AS laundry_method_code
+                COALESCE(ml.code, CASE WHEN td.laundry_method_id = 2 THEN 'DC' ELSE 'WC' END) AS laundry_method_code,
+                COALESCE(po.full_name, po.name) AS production_outlet_name, po.outlet_code AS production_outlet_code
          FROM tr_transaction_detail td
          LEFT JOIN mst_service s ON s.id = td.service_id
          LEFT JOIN mst_method_laundry ml ON ml.id = td.laundry_method_id
+         LEFT JOIN mst_outlet po ON po.id = td.production_outlet_id
          WHERE td.transaction_id = ?
          ORDER BY td.id ASC`,
         [row.id]
@@ -538,6 +649,7 @@ export const getTransactionById = async (req, res) => {
       ...progressRows.map((p) => p.hold_resolved_by),
       ...logs.map((l) => l.cashier_employee_id),
       ...smartlinkEmployeeIds(smartlinkRows),
+      ...details.map((d) => d.production_assigned_by),
       row.cashier_employee_id,
       row.settled_by_employee_id,
     ]);
@@ -631,6 +743,10 @@ export const getTransactionById = async (req, res) => {
       workers: [...(smartlinkByDetail[d.id] || []), ...(progressByDetail[d.id] || [])].sort(byTime),
       bag_history: Object.values(bagsByDetail[d.id] || {}),
       kg_items: kgByDetail[d.id] || [],
+      // Distribusi Drop Point: siapa yang membagi item ke outlet produksi lain
+      production_assigned_by_name: d.production_assigned_by
+        ? empMap[d.production_assigned_by] || `Karyawan #${d.production_assigned_by}`
+        : null,
     }));
 
     let cashierName = null;
@@ -1035,7 +1151,7 @@ export const getRefundRequests = async (req, res) => {
 
 async function loadPendingRefund(conn, refundId) {
   const [rows] = await conn.query(
-    `SELECT rf.*, t.order_no, t.customer_id, t.outlet_id, t.payment_status
+    `SELECT rf.*, t.order_no, t.customer_id, t.outlet_id, t.payment_status, t.payment_method AS order_payment_method
      FROM tr_transaction_refund rf
      JOIN tr_transaction t ON t.id = rf.transaction_id
      WHERE rf.id = ?
@@ -1099,21 +1215,19 @@ export const approveRefundRequest = async (req, res) => {
         "UPDATE mst_customer SET deposit_balance = ?, updated_at = NOW() WHERE id = ?",
         [balanceAfter, refund.customer_id]
       );
-      const [mut] = await conn.query(
-        `INSERT INTO tr_customer_deposit
-         (customer_id, order_id, outlet_id, cashier_employee_id, type, amount, balance_before, balance_after, payment_method, notes)
-         VALUES (?, ?, ?, ?, 'Refund', ?, ?, ?, 'Refund Nota', ?)`,
-        [
-          refund.customer_id,
-          refund.transaction_id,
-          refund.outlet_id || null,
-          employee.employee_id,
-          amount,
-          balanceBefore,
-          balanceAfter,
-          `Refund nota ${refund.order_no} jadi deposit (disetujui ${employee.full_name})`,
-        ]
-      );
+      // Bayar pakai Potong Saldo X → kembali ke saldo X; bayar uang → masuk Saldo Deposit
+      const mut = await insertDepositMutation(conn, {
+        customer_id: refund.customer_id,
+        order_id: refund.transaction_id,
+        outlet_id: refund.outlet_id || null,
+        cashier_employee_id: employee.employee_id,
+        type: "Refund",
+        amount,
+        balance_before: balanceBefore,
+        balance_after: balanceAfter,
+        payment_method: "Refund Nota",
+        notes: `Refund nota ${refund.order_no} jadi deposit (disetujui ${employee.full_name})`,
+      }, walletFromMethod(refund.order_payment_method) || "Deposit");
       depositMutationId = mut.insertId;
     }
 

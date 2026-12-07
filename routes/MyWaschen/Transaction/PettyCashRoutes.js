@@ -8,11 +8,13 @@ import {
   approvePettyCash,
   rejectPettyCash,
   deletePettyCash,
+  getPettyCashDeleteLog,
 } from "../../../controllers/MyWaschen/Transaction/PettyCashController.js";
 
 const router = express.Router();
 
 router.get("/summary", requireAuth, getPettyCashSummary);
+router.get("/delete-log", requireAuth, getPettyCashDeleteLog);
 router.get("/", requireAuth, getPettyCashList);
 router.get("/:id", requireAuth, getPettyCashById);
 router.put("/:id", requireAuth, updatePettyCash);
