@@ -1036,13 +1036,16 @@ export const getRekapSewaLinen = async (req, res) => {
       return res.status(400).json({ success: false, message: "Rumah sakit tidak valid" });
     }
 
-    let hospitalSql = "SELECT id, hospital_name FROM mst_hospital";
+    // first_bast_date: RS yang sudah memakai BAST -> stok awal rekap dihitung dari BAST, bukan dari stok input
+    let hospitalSql = `SELECT h.id, h.hospital_name,
+       (SELECT DATE_FORMAT(MIN(b.bast_date), '%Y-%m-%d') FROM tr_bast_linen_sewa b WHERE b.hospital_id = h.id) AS first_bast_date
+       FROM mst_hospital h`;
     const hospitalParams = [];
     if (hospitalId) {
-      hospitalSql += " WHERE id = ?";
+      hospitalSql += " WHERE h.id = ?";
       hospitalParams.push(hospitalId);
     }
-    hospitalSql += " ORDER BY hospital_name ASC";
+    hospitalSql += " ORDER BY h.hospital_name ASC";
     const [hospitals] = await safeIKMQuery(hospitalSql, hospitalParams);
     if (!hospitals.length) {
       return res.json({ success: true, hospitals: [], linens: [], movements: [], usage: [] });
@@ -1071,9 +1074,9 @@ export const getRekapSewaLinen = async (req, res) => {
               COALESCE(SUM(d.qty_penarikan), 0) AS qty_penarikan
        FROM tr_bast_linen_sewa b
        JOIN tr_bast_linen_sewa_detail d ON d.bast_id = b.id
-       WHERE b.hospital_id IN (${ph}) AND b.bast_date >= ?
+       WHERE b.hospital_id IN (${ph}) AND b.bast_date <= ?
        GROUP BY b.hospital_id, d.hospital_linen_id, DATE_FORMAT(b.bast_date, '%Y-%m-%d')`,
-      [...hospitalIds, `${startDate} 00:00:00`]
+      [...hospitalIds, `${endDate} 23:59:59`]
     );
     const [usage] = await safeIKMQuery(
       `SELECT tr.hospital_id, d.hospital_linen_id,
