@@ -10,6 +10,7 @@ import cors from "cors";
 import cookieParser from "cookie-parser";
 import session from "express-session";
 import MySQLStore from "express-mysql-session";
+import { activityLogger } from "./middleware/activityLog.js";
 import cron from "node-cron";
 
 import { pool, startDbPing, safeQuery } from "./db/pool.js";
@@ -284,6 +285,9 @@ app.use(
     },
   })
 );
+
+// Log aktivitas semua perubahan data (siapa, kapan, apa) -> tr_activity_log
+app.use(activityLogger);
 
 // =========================
 // Static assets (DEV vs PROD)
