@@ -4,6 +4,9 @@ import {
 	ALORA_ACTIVE_EMPLOYEE_CONDITION,
 } from "./utils/aloraEmployeeAccess.js";
 
+// Izin setengah hari / per jam. Sama dengan definisi parsial di alora-mobile.
+const PARTIAL_DURATION_TYPES = new Set(["partial", "half_day", "half_day_morning", "half_day_afternoon"]);
+
 function toISODateString(value) {
 	return /^\d{4}-\d{2}-\d{2}$/.test(value || "") ? value : null;
 }
@@ -172,7 +175,7 @@ export const getPayrollRekap = async (req, res) => {
 				doctor_note_path,
 				doctor_note_file
 			FROM tr_worker_leaves
-			WHERE status = 'approved'
+			WHERE status = 'disetujui'
 			  AND start_date <= ? AND end_date >= ?
 			  AND employee_id IN (?)`,
 			[endDate, startDate, empIds]
@@ -192,7 +195,7 @@ export const getPayrollRekap = async (req, res) => {
 				employee_id,
 				COALESCE(SUM(duration_hours), 0) AS total_approved_ot
 			FROM tr_worker_lembur_ro
-			WHERE request_type = 'lembur' AND status = 'approved'
+			WHERE request_type = 'lembur' AND status = 'disetujui'
 			  AND work_date >= ? AND work_date <= ?
 			  AND employee_id IN (?)
 			GROUP BY employee_id`,
@@ -208,7 +211,7 @@ export const getPayrollRekap = async (req, res) => {
 				employee_id,
 				COALESCE(SUM(ABS(hours)), 0) AS total_used_ot
 			FROM tr_overtime_ledger
-			WHERE mutation_type = 'debit'
+			WHERE mutation_type = 'used'
 			  AND DATE(created_at) >= ? AND DATE(created_at) <= ?
 			  AND employee_id IN (?)
 			GROUP BY employee_id`,
@@ -248,7 +251,7 @@ export const getPayrollRekap = async (req, res) => {
 			// Check half-day unpaid and overtime uncovered hours from leaves
 			empLeaves.forEach((lv) => {
 				const unpaidH = Number(lv.funding_unpaid_hours) || 0;
-				if (lv.duration_type === "half_day") {
+				if (PARTIAL_DURATION_TYPES.has(String(lv.duration_type || "").toLowerCase())) {
 					izinHalfDayCount += 1;
 					if (unpaidH > 0) {
 						potPerJamHours += unpaidH;
@@ -318,6 +321,8 @@ export const getPayrollRekap = async (req, res) => {
 						const fSrc = String(leaveOnDate.funding_sources || "").toLowerCase();
 						if (fSrc.includes("overtime") && Number(leaveOnDate.funding_unpaid_hours || 0) === 0) {
 							izinSeharianLemburCount += 1;
+						} else if (fSrc.includes("replace_off") && Number(leaveOnDate.funding_unpaid_hours || 0) === 0) {
+							roCount += 1;
 						} else {
 							izinSeharianUnpaidCount += 1;
 						}

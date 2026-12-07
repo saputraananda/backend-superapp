@@ -17,6 +17,10 @@ import {
 	ALORA_HRD_POSITION_IDS,
 } from "./utils/aloraEmployeeAccess.js";
 
+// Telat >= 60 menit (dari 08:00) setara jam masuk 09:00 ke atas; di bawah itu tidak bisa dipotong lembur/RO.
+const LATE_COMPENSATE_MIN_MINUTES = 60;
+const LATE_COMPENSATE_TOO_EARLY_MESSAGE = "Keterlambatan sebelum pukul 09:00 tidak bisa dipotong lembur atau RO";
+
 const ALLOWED_STATUS_LABELS = new Set([
 	"Belum check-in",
 	"Belum check-out",
@@ -1604,6 +1608,9 @@ export const getLateCompensationInfo = async (req, res) => {
 		if (lateMinutes <= 0 && !att.is_late_waived) {
 			return res.status(400).json({ success: false, message: "Absensi ini tidak tercatat memiliki keterlambatan" });
 		}
+		if (!att.is_late_waived && lateMinutes < LATE_COMPENSATE_MIN_MINUTES) {
+			return res.status(400).json({ success: false, message: LATE_COMPENSATE_TOO_EARLY_MESSAGE });
+		}
 
 		const hoursNeeded = Math.round((lateMinutes / 60) * 100) / 100;
 		const workDate = toDateOnlyJakarta(att.attendance_date);
@@ -1692,6 +1699,10 @@ export const compensateLateAttendance = async (req, res) => {
 			});
 		}
 
+		if (lateMinutes < LATE_COMPENSATE_MIN_MINUTES) {
+			return res.status(400).json({ success: false, message: LATE_COMPENSATE_TOO_EARLY_MESSAGE });
+		}
+
 		const hoursNeeded = Math.round((lateMinutes / 60) * 100) / 100;
 		const workDate = toDateOnlyJakarta(att.attendance_date);
 		const actionNote = note?.trim() || `Tutup keterlambatan ${lateMinutes}m (${hoursNeeded}j) tgl ${workDate}`;
@@ -1757,6 +1768,48 @@ export const compensateLateAttendance = async (req, res) => {
 		return res.status(error.statusCode || 500).json({
 			success: false,
 			message: error.message || "Gagal melakukan kompensasi keterlambatan",
+		});
+	}
+};
+
+/**
+ * POST /alora/attendance/:id/clear-late-flag
+ * Menghapus tanda "Perlu Potong Saldo Lembur" (pending_overtime) pada satu absensi (hanya HR).
+ * Tidak menyentuh menit telat, status telat, maupun is_late_waived.
+ */
+export const clearLateCompensationFlag = async (req, res) => {
+	try {
+		const hrAuth = await assertAttendanceHrd(req);
+		const id = toPositiveInt(req.params.id);
+		if (!id) return res.status(400).json({ success: false, message: "ID absensi tidak valid" });
+
+		const [rows] = await safeAloraMobileQuery(
+			`SELECT id, late_compensation_type FROM tr_worker_attendance WHERE id = ? LIMIT 1`,
+			[id]
+		);
+		if (!rows || rows.length === 0) {
+			return res.status(404).json({ success: false, message: "Data absensi tidak ditemukan" });
+		}
+		if (rows[0].late_compensation_type !== "pending_overtime") {
+			return res.status(400).json({ success: false, message: "Absensi ini tidak memiliki tanda Perlu Potong" });
+		}
+
+		await safeAloraMobileQuery(
+			`UPDATE tr_worker_attendance
+			 SET late_compensation_type = NULL,
+			     late_compensation_hours = NULL,
+			     updated_at = NOW()
+			 WHERE id = ? AND late_compensation_type = 'pending_overtime'`,
+			[id]
+		);
+
+		console.info("[clearLateCompensationFlag]", { attendanceId: id, hrEmployeeId: hrAuth.currentEmpId || null });
+		return res.json({ success: true, message: "Tanda berhasil dihapus" });
+	} catch (error) {
+		console.error("[clearLateCompensationFlag] Error:", error);
+		return res.status(error.statusCode || 500).json({
+			success: false,
+			message: error.message || "Gagal menghapus tanda",
 		});
 	}
 };

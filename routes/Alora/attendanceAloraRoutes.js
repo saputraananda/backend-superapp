@@ -9,6 +9,7 @@ import {
 	deleteManualAttendance,
 	getLateCompensationInfo,
 	compensateLateAttendance,
+	clearLateCompensationFlag,
 } from "../../controllers/Alora/attendanceAloraController.js";
 import {
 	getPendingApprovals,
@@ -28,6 +29,7 @@ router.put("/:id/manual", requireAuth, updateManualAttendance);
 router.delete("/:id/manual", requireAuth, deleteManualAttendance);
 router.get("/:id/compensation-info", requireAuth, getLateCompensationInfo);
 router.post("/:id/compensate-late", requireAuth, compensateLateAttendance);
+router.post("/:id/clear-late-flag", requireAuth, clearLateCompensationFlag);
 router.get("/", requireAuth, getAttendanceReport);
 router.post("/:id/bod-attachment", requireAuth, bodUploadMiddleware, uploadBodAttachment);
 router.post("/:id/approve-supervisor", requireAuth, approveSupervisor);
