@@ -1,6 +1,6 @@
 import { safeMyWaschenQuery, safeQuery } from "../../../db/pool.js";
 import { posFileUrl } from "../utils/waschenPosUpload.js";
-import { getShiftPaymentFrom, getShiftRevenue, isTunaiMethod, isNonRevenueMethod, REVENUE_LOG_TYPES } from "../utils/revenue.js";
+import { getBackdateCashAdjust, getShiftPaymentFrom, getShiftRevenue, isTunaiMethod, isNonRevenueMethod, REVENUE_LOG_TYPES } from "../utils/revenue.js";
 
 /** Batas upload bukti setoran tunai: H+1 dari tanggal closing (sama dengan POS). */
 const DEPOSIT_DUE_DAYS = 1;
@@ -126,7 +126,11 @@ async function enrichShiftRow(row, nameMap, revOverride = null) {
       || (isAutoClosed(row) ? "Sistem (otomatis ganti hari)" : null),
     autoClosed: isAutoClosed(row),
     lastActiveName: formatEmployeeLabel(row.last_active_employee_id, nameMap),
-    deposit: buildDepositInfo(row, nameMap, rev.tunai),
+    // Setoran = uang tunai fisik shift ini (termasuk pelunasan tunai backdate yang diinput di shift ini)
+    deposit: buildDepositInfo(row, nameMap, rev.cashTunai ?? rev.tunai),
+    cashTunai: rev.cashTunai ?? rev.tunai,
+    backdateCashIn: rev.backdateCashIn || 0,
+    backdateCashOut: rev.backdateCashOut || 0,
     outletCode: row.outlet_code,
     outletName: row.outlet_name,
     outletFullName: row.outlet_full_name,
@@ -322,7 +326,11 @@ async function buildShiftList(rows, nameMap) {
       })
       .sort((a, b) => (a.lastPaidAt < b.lastPaidAt ? -1 : a.lastPaidAt > b.lastPaidAt ? 1
         : String(a.orderNo).localeCompare(String(b.orderNo))));
-    const enriched = await enrichShiftRow(row, nameMap, { tunai, nonTunai, total: tunai + nonTunai, nonRevenue });
+    const adj = await getBackdateCashAdjust({ outletId: oid, from, to });
+    const enriched = await enrichShiftRow(row, nameMap, {
+      tunai, nonTunai, total: tunai + nonTunai, nonRevenue,
+      cashTunai: tunai + adj.cashIn - adj.cashOut, backdateCashIn: adj.cashIn, backdateCashOut: adj.cashOut,
+    });
     return { ...enriched, transactions };
   }));
 }
