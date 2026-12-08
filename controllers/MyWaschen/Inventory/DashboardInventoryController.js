@@ -1,4 +1,5 @@
 import { safeMyWaschenQuery, safeQuery } from "../../../db/pool.js";
+import { hideBomLogSql, hideBomLogSqlNoAlias, isBomAutoEnabled } from "../utils/bomSwitch.js";
 
 /**
  * GET /waschen/inventory/dashboard
@@ -9,6 +10,7 @@ export const getInventoryDashboard = async (req, res) => {
     const search = String(req.query.search || "").trim();
     const lowOnly = String(req.query.lowOnly || "") === "1";
     const matrixLimit = Math.min(200, Math.max(10, Number(req.query.matrixLimit) || 80));
+    const bomEnabled = await isBomAutoEnabled();
 
     const [overviewRows] = await safeMyWaschenQuery(`
       SELECT
@@ -20,7 +22,7 @@ export const getInventoryDashboard = async (req, res) => {
         (SELECT COUNT(*) FROM tr_inventory_stock s
            WHERE s.is_active = 1 AND s.qty_current <= 0) AS zero_stock_count,
         (SELECT COUNT(*) FROM tr_inventory_log
-           WHERE created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)) AS movements_7d
+           WHERE created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)${hideBomLogSqlNoAlias(bomEnabled)}) AS movements_7d
     `);
     const overview = overviewRows[0] || {};
 
@@ -40,6 +42,7 @@ export const getInventoryDashboard = async (req, res) => {
       LEFT JOIN (
         SELECT outlet_id, MAX(created_at) AS last_at
         FROM tr_inventory_log
+        WHERE 1=1${hideBomLogSqlNoAlias(bomEnabled)}
         GROUP BY outlet_id
       ) l ON l.outlet_id = o.id
       GROUP BY o.id, o.outlet_code, o.name, o.full_name
@@ -124,7 +127,7 @@ export const getInventoryDashboard = async (req, res) => {
       LEFT JOIN mst_outlet o ON o.id = l.outlet_id
       LEFT JOIN mst_inventory_item i ON i.id = l.item_id
       LEFT JOIN mst_unit u ON u.id = i.unit_id
-      WHERE l.created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)
+      WHERE l.created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)${hideBomLogSql(bomEnabled, "l")}
       ORDER BY l.id DESC
       LIMIT 500
     `);
@@ -211,6 +214,7 @@ export const getInventoryDashboard = async (req, res) => {
       LEFT JOIN mst_outlet o ON o.id = l.outlet_id
       LEFT JOIN mst_inventory_item i ON i.id = l.item_id
       LEFT JOIN mst_unit u ON u.id = i.unit_id
+      WHERE 1=1${hideBomLogSql(bomEnabled, "l")}
       ORDER BY l.id DESC
       LIMIT 25
     `);

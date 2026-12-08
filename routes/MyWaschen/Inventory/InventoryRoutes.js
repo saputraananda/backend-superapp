@@ -1,4 +1,5 @@
 import express from "express";
+import { getBomSettingHandler, updateBomSettingHandler } from "../../../controllers/MyWaschen/utils/bomSwitch.js";
 import { requireAuth } from "../../../middleware/auth.js";
 import {
   getInventoryItems,
@@ -33,6 +34,8 @@ router.delete("/items/:id", deleteInventoryItem);
 router.get("/items-available", getAvailableItemsForOutlet);
 
 router.get("/stock", getOutletStock);
+router.get("/bom-setting", getBomSettingHandler);
+router.put("/bom-setting", requireAuth, updateBomSettingHandler);
 router.post("/stock", assignItemToOutlet);
 router.post("/stock/seed-outlet", seedOutletCatalog);
 router.put("/stock/:id", updateOutletStock);

@@ -1,4 +1,5 @@
 import { safeMyWaschenQuery, safeQuery } from "../../../db/pool.js";
+import { isBomAutoEnabled, hideBomLogSql } from "../utils/bomSwitch.js";
 
 function todayWibISO() {
   return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Jakarta" }).format(new Date());
@@ -238,6 +239,7 @@ export const getOutletStock = async (req, res) => {
     const sortCol = sortBy === "name" || sortBy === "code" ? `i.${sortBy}` : `s.${sortBy}`;
 
     const today = todayWibISO();
+    const BOM_AUTO_ENABLED = await isBomAutoEnabled();
     const where = ["s.outlet_id = ?", "s.is_active = 1"];
     // urutan placeholder: qty_today (SELECT), subquery qty_expected (FROM), lalu WHERE
     const params = [today, outletId, outletId];
@@ -278,7 +280,7 @@ export const getOutletStock = async (req, res) => {
          JOIN mst_service_inventory si ON si.item_id = s2.item_id AND si.is_active = 1
          JOIN tr_transaction t ON t.outlet_id = s2.outlet_id
          JOIN tr_transaction_detail td ON td.transaction_id = t.id AND td.service_id = si.service_id
-         WHERE s2.outlet_id = ? AND s2.is_active = 1
+         WHERE s2.outlet_id = ? AND s2.is_active = 1${BOM_AUTO_ENABLED ? "" : " AND 0"}
            AND td.item_work_status IN ('Selesai', 'Siap Diambil', 'Siap Diantar')
            AND (s2.period_start IS NULL
                 OR DATE(COALESCE(td.item_completed_at, t.order_date)) >= s2.period_start)
@@ -294,10 +296,11 @@ export const getOutletStock = async (req, res) => {
       const qtyActual = num(r.qty_actual);
       return {
         ...r,
-        qty_expected: qtyExpected,
+        // Saklar BOM mati → null (tampil "–")
+        qty_expected: BOM_AUTO_ENABLED ? qtyExpected : null,
         qty_actual: qtyActual,
         qty_remaining: num(r.qty_current),
-        qty_variance: qtyExpected - qtyActual,
+        qty_variance: BOM_AUTO_ENABLED ? qtyExpected - qtyActual : null,
       };
     });
 
@@ -597,7 +600,8 @@ export const getInventoryLogs = async (req, res) => {
       where.push("l.item_id = ?");
       params.push(itemId);
     }
-    const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    const bomEnabled = await isBomAutoEnabled();
+    const whereSql = `WHERE 1=1${where.length ? ` AND ${where.join(" AND ")}` : ""}${hideBomLogSql(bomEnabled, "l")}`;
 
     const [rows] = await safeMyWaschenQuery(
       `SELECT l.*, i.code AS item_code, i.name AS item_name,
