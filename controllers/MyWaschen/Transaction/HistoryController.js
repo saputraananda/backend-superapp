@@ -794,12 +794,21 @@ export const getTransactionById = async (req, res) => {
     // Pelunasan gabungan: nomor batch + nota lain yang ikut dibayar
     const batchIds = [...new Set(paymentLogs.map((l) => Number(l.payment_batch_id)).filter(Boolean))];
     if (batchIds.length) {
-      const [batchRows, batchItems] = await Promise.all([
-        safeMyWaschenQuery('SELECT id, batch_no, payment_proof_url FROM tr_payment_batch WHERE id IN (?)', [batchIds]),
+      // safeMyWaschenQuery → [rows, fields]; ambil rows-nya
+      const [[batchRows], [batchItems]] = await Promise.all([
         safeMyWaschenQuery(
-          `SELECT bi.batch_id, bi.transaction_id, bi.allocated_amount, t.order_no
+          `SELECT b.id, b.batch_no, b.payment_proof_url, b.customer_id, c.name AS customer_name
+           FROM tr_payment_batch b
+           LEFT JOIN mst_customer c ON c.id = b.customer_id
+           WHERE b.id IN (?)`,
+          [batchIds]
+        ),
+        safeMyWaschenQuery(
+          `SELECT bi.batch_id, bi.transaction_id, bi.allocated_amount, t.order_no,
+                  t.customer_id, c.name AS customer_name
            FROM tr_payment_batch_item bi
            JOIN tr_transaction t ON t.id = bi.transaction_id
+           LEFT JOIN mst_customer c ON c.id = t.customer_id
            WHERE bi.batch_id IN (?)
            ORDER BY bi.id ASC`,
           [batchIds]
@@ -813,10 +822,16 @@ export const getTransactionById = async (req, res) => {
         log.batch_no = b.batch_no;
         log.batch_proof_url = b.payment_proof_url || null;
         log.batch_total = notas.reduce((sum, i) => sum + (Number(i.allocated_amount) || 0), 0);
+        // Pembayar batch; joinan = ada nota milik pelanggan lain
+        log.batch_payer_id = b.customer_id || null;
+        log.batch_payer_name = b.customer_name || null;
+        log.batch_paid_by_other = Boolean(b.customer_id) && Number(b.customer_id) !== Number(row.customer_id);
         log.batch_notas = notas.map((i) => ({
           transaction_id: i.transaction_id,
           order_no: i.order_no,
           allocated_amount: Number(i.allocated_amount) || 0,
+          customer_id: i.customer_id,
+          customer_name: i.customer_name || null,
           is_self: Number(i.transaction_id) === Number(row.id),
         }));
       }
