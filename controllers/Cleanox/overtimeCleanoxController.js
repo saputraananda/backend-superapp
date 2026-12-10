@@ -1,12 +1,12 @@
 import { safeQuery, safeCleanoxQuery } from "../../db/pool.js";
 import { getCleanoxProduksiRoleMap } from "./utils/cleanoxProduksiEmployees.js";
 import { nowWIB } from "../../utils/timeWIB.js";
+import { findCleanoxModuleUser } from "./utils/cleanoxModuleAccess.js";
 
 const CLEANOX_COMPANY_ID = 3;
 const ALLOWED_TYPES = new Set(["checkout", "pengajuan"]);
 const ALLOWED_STATUSES = new Set(["pengajuan", "disetujui", "ditolak", "aktif", "selesai"]);
 const DECISION_STATUSES = new Set(["disetujui", "ditolak"]);
-const CLEANOX_MODULE_PATH = "/cleanox-management-system";
 const MAX_NOTE_LENGTH = 1000;
 
 function toISODateString(value) {
@@ -305,19 +305,6 @@ export const getOvertimeById = async (req, res) => {
 	}
 };
 
-// Pemutus harus punya role yang boleh membuka modul Cleanox; dicek di server, bukan hanya di tampilan.
-async function findCleanoxDecider(userId) {
-	const [users] = await safeQuery("SELECT role, name FROM users WHERE id = ?", [userId]);
-	const user = users?.[0];
-	if (!user) return null;
-
-	const [apps] = await safeQuery("SELECT authorization FROM mst_apps WHERE href = ? AND is_active = 1", [
-		CLEANOX_MODULE_PATH,
-	]);
-	const allowedRoles = String(apps?.[0]?.authorization || "").split(",").map((role) => role.trim());
-	return allowedRoles.includes(user.role) ? user : null;
-}
-
 export const updateOvertimeStatus = async (req, res) => {
 	try {
 		const id = toPositiveInt(req.params.id);
@@ -329,7 +316,7 @@ export const updateOvertimeStatus = async (req, res) => {
 		const note = String(req.body?.note || "").trim().slice(0, MAX_NOTE_LENGTH);
 		if (status === "ditolak" && !note) return res.status(400).json({ message: "Alasan penolakan wajib diisi" });
 
-		const decider = await findCleanoxDecider(req.session.userId);
+		const decider = await findCleanoxModuleUser(req.session.userId);
 		if (!decider) return res.status(403).json({ message: "Anda tidak berhak memutuskan lembur Cleanox" });
 
 		const [result] = await safeCleanoxQuery(
