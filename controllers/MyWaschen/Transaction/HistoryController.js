@@ -277,6 +277,8 @@ export const getTransactions = async (req, res) => {
     const workMax = req.query.workMax !== undefined && req.query.workMax !== "" ? Number(req.query.workMax) : null;
     const includeDeleted = String(req.query.includeDeleted || "") === "1";
     const listType = String(req.query.listType || "active").trim(); // active | delete (refund → GET /refunds)
+    // Filter & urutan tanggal: "created" = tanggal buat nota (default), "settled" = tanggal pelunasan
+    const dateBy = String(req.query.dateBy || "").trim() === "settled" ? "settled" : "created";
 
     const where = [];
     const params = [];
@@ -295,7 +297,7 @@ export const getTransactions = async (req, res) => {
     //   untuk nota yang hanya ada satu.
     // - Selain itu / nota tidak ketemu persis → LIKE di nota + nama / HP / kode pelanggan.
     // barcode selalu = order_no (dicek prod 2026-11-30), jadi tidak dicari terpisah.
-    let searchNeedsCustomer = false;
+    const searchNeedsCustomer = false; // pencarian sudah jadi daftar id, hitungan tidak perlu join customer
     if (search) {
       const compact = search.replace(/\s+/g, "");
       let exactNota = false;
@@ -307,10 +309,30 @@ export const getTransactions = async (req, res) => {
         where.push("t.order_no = ?");
         params.push(compact);
       } else {
-        where.push(`(t.order_no LIKE ? OR c.name LIKE ? OR c.phone LIKE ? OR c.customer_code LIKE ?)`);
+        // Cari id yang cocok dulu (customer ±8 rb baris, nomor nota lewat indeks order_no), lalu
+        // filter nota per id. Join + LIKE ke 122 rb nota butuh ±0,8 dtk per query (×2 per halaman).
         const like = `%${search}%`;
-        params.push(like, like, like, like);
-        searchNeedsCustomer = true;
+        const [[custRows], [notaRows]] = await Promise.all([
+          safeMyWaschenQuery(
+            "SELECT id FROM mst_customer WHERE name LIKE ? OR phone LIKE ? OR customer_code LIKE ? LIMIT 5000",
+            [like, like, like]
+          ),
+          // Huruf di nomor nota hanya awalan (WLSE…), jadi pencarian tanpa angka cukup cocokkan awalan (pakai indeks)
+          safeMyWaschenQuery(
+            "SELECT id FROM tr_transaction WHERE order_no LIKE ? LIMIT 5000",
+            [/\d/.test(compact) ? `%${compact}%` : `${compact}%`]
+          ),
+        ]);
+        const conds = [];
+        if (custRows.length) {
+          conds.push("t.customer_id IN (?)");
+          params.push(custRows.map((r) => r.id));
+        }
+        if (notaRows.length) {
+          conds.push("t.id IN (?)");
+          params.push(notaRows.map((r) => r.id));
+        }
+        where.push(conds.length ? `(${conds.join(" OR ")})` : "0 = 1");
       }
     }
     if (outletId) {
@@ -326,7 +348,13 @@ export const getTransactions = async (req, res) => {
       }
     }
     // Daftar pengajuan hapus difilter menurut waktu pengajuan, bukan tanggal nota
-    const dateCol = isDeleteList ? "t.delete_requested_at" : "t.order_date";
+    // Tanggal pelunasan = settled_at (pelunasan DP/Outstanding), atau paid_at bila nota langsung Lunas
+    const SETTLED_EXPR = "COALESCE(t.settled_at, CASE WHEN t.payment_status = 'Lunas' THEN t.paid_at END)";
+    const bySettled = !isDeleteList && dateBy === "settled";
+    const dateCol = isDeleteList ? "t.delete_requested_at" : bySettled ? SETTLED_EXPR : "t.order_date";
+    const orderSql = bySettled
+      ? `(${SETTLED_EXPR} IS NULL) ASC, ${SETTLED_EXPR} DESC, t.id DESC`
+      : "t.order_date DESC, t.id DESC";
     if (date) {
       where.push(`${dateCol} >= ? AND ${dateCol} <= ?`);
       params.push(`${date} 00:00:00`, `${date} 23:59:59`);
@@ -387,14 +415,14 @@ export const getTransactions = async (req, res) => {
         `${TXN_SELECT}
          JOIN (
            SELECT t.id ${countFrom} ${whereSql}
-           ORDER BY t.order_date DESC, t.id DESC LIMIT ? OFFSET ?
+           ORDER BY ${orderSql} LIMIT ? OFFSET ?
          ) pg ON pg.id = t.id
-         ORDER BY t.order_date DESC, t.id DESC`,
+         ORDER BY ${orderSql}`,
         [...params, pageSize, (page - 1) * pageSize]
       );
     } else {
       [rows] = await safeMyWaschenQuery(
-        `${TXN_SELECT} ${whereSql} ORDER BY ${isDeleteList ? "t.delete_requested_at DESC," : ""} t.order_date DESC, t.id DESC LIMIT 500`,
+        `${TXN_SELECT} ${whereSql} ORDER BY ${isDeleteList ? "t.delete_requested_at DESC," : ""} ${orderSql} LIMIT 500`,
         params
       );
     }
@@ -762,6 +790,52 @@ export const getTransactionById = async (req, res) => {
       ...l,
       cashier_name: empMap[l.cashier_employee_id] || null,
     }));
+
+    // Pelunasan gabungan: nomor batch + nota lain yang ikut dibayar
+    const batchIds = [...new Set(paymentLogs.map((l) => Number(l.payment_batch_id)).filter(Boolean))];
+    if (batchIds.length) {
+      // safeMyWaschenQuery → [rows, fields]; ambil rows-nya
+      const [[batchRows], [batchItems]] = await Promise.all([
+        safeMyWaschenQuery(
+          `SELECT b.id, b.batch_no, b.payment_proof_url, b.customer_id, c.name AS customer_name
+           FROM tr_payment_batch b
+           LEFT JOIN mst_customer c ON c.id = b.customer_id
+           WHERE b.id IN (?)`,
+          [batchIds]
+        ),
+        safeMyWaschenQuery(
+          `SELECT bi.batch_id, bi.transaction_id, bi.allocated_amount, t.order_no,
+                  t.customer_id, c.name AS customer_name
+           FROM tr_payment_batch_item bi
+           JOIN tr_transaction t ON t.id = bi.transaction_id
+           LEFT JOIN mst_customer c ON c.id = t.customer_id
+           WHERE bi.batch_id IN (?)
+           ORDER BY bi.id ASC`,
+          [batchIds]
+        ),
+      ]);
+      const batchMap = new Map((batchRows || []).map((b) => [Number(b.id), b]));
+      for (const log of paymentLogs) {
+        const b = batchMap.get(Number(log.payment_batch_id));
+        if (!b) continue;
+        const notas = (batchItems || []).filter((i) => Number(i.batch_id) === Number(b.id));
+        log.batch_no = b.batch_no;
+        log.batch_proof_url = b.payment_proof_url || null;
+        log.batch_total = notas.reduce((sum, i) => sum + (Number(i.allocated_amount) || 0), 0);
+        // Pembayar batch; joinan = ada nota milik pelanggan lain
+        log.batch_payer_id = b.customer_id || null;
+        log.batch_payer_name = b.customer_name || null;
+        log.batch_paid_by_other = Boolean(b.customer_id) && Number(b.customer_id) !== Number(row.customer_id);
+        log.batch_notas = notas.map((i) => ({
+          transaction_id: i.transaction_id,
+          order_no: i.order_no,
+          allocated_amount: Number(i.allocated_amount) || 0,
+          customer_id: i.customer_id,
+          customer_name: i.customer_name || null,
+          is_self: Number(i.transaction_id) === Number(row.id),
+        }));
+      }
+    }
 
     const order = mapTransactionRow({
       ...row,

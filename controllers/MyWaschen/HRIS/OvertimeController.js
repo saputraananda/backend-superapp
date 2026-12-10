@@ -38,6 +38,53 @@ const mapOt = (r, empMap) => ({
   employee_code: empMap.get(Number(r.employee_id))?.employee_code || null,
 });
 
+// Hitungan pcs/kg satu baris tr_item_progress (dipakai daftar & detail)
+const measureWork = (r) => {
+  const unit = String(r.unit || "").toLowerCase();
+  const isKg = r.category_code === "KILOAN" || unit === "kg";
+  return {
+    is_kg: isKg,
+    pcs_worked: Number(r.bag_qty_pcs) || Number(r.packing_qty_pcs) || (isKg ? 0 : Number(r.qty) || 0),
+    kg_worked: isKg ? Number(r.qty) || 0 : 0,
+  };
+};
+
+const STAGE_ORDER = ["frontliner", "washing", "ironing", "packing", "delivery", "handover"];
+
+/** Map overtime_id → [{ stage, count, pcs, kg }] */
+const getTeamsByOvertime = async (overtimeIds) => {
+  const result = new Map();
+  if (!overtimeIds.length) return result;
+  const [rows] = await safeMyWaschenQuery(
+    `SELECT p.overtime_id, p.stage, d.qty, d.unit, cat.code AS category_code,
+       COALESCE((SELECT SUM(b.qty_pcs) FROM tr_item_bag_detail b WHERE b.progress_id = p.id), 0) AS bag_qty_pcs,
+       COALESCE((SELECT SUM(pk.qty_pcs) FROM tr_item_packing pk WHERE pk.progress_id = p.id), 0) AS packing_qty_pcs
+     FROM tr_item_progress p
+     LEFT JOIN tr_transaction_detail d ON d.id = p.transaction_detail_id
+     LEFT JOIN mst_service s ON s.id = d.service_id
+     LEFT JOIN mst_service_category cat ON cat.id = s.category_id
+     WHERE p.overtime_id IN (${overtimeIds.map(() => "?").join(",")})`,
+    overtimeIds,
+  );
+  for (const r of rows) {
+    const teams = result.get(r.overtime_id) || [];
+    let team = teams.find((t) => t.stage === r.stage);
+    if (!team) {
+      team = { stage: r.stage, count: 0, pcs: 0, kg: 0 };
+      teams.push(team);
+    }
+    const work = measureWork(r);
+    team.count += 1;
+    team.pcs += work.pcs_worked;
+    team.kg = Math.round((team.kg + work.kg_worked) * 100) / 100;
+    result.set(r.overtime_id, teams);
+  }
+  for (const teams of result.values()) {
+    teams.sort((a, b) => STAGE_ORDER.indexOf(a.stage) - STAGE_ORDER.indexOf(b.stage));
+  }
+  return result;
+};
+
 const reconcileOnApprove = async (overtimeId) => {
   await safeMyWaschenQuery(
     `UPDATE tr_item_progress
@@ -129,6 +176,9 @@ export const getOvertimeList = async (req, res) => {
       dibatalkan: items.filter((r) => r.status === "dibatalkan").length,
     };
 
+    const teamMap = await getTeamsByOvertime(items.map((r) => r.id));
+    items = items.map((r) => ({ ...r, teams: teamMap.get(r.id) || [] }));
+
     return res.json({ success: true, data: items, summary });
   } catch (err) {
     console.error("getOvertimeList:", err);
@@ -167,6 +217,8 @@ export const getOvertimeDetail = async (req, res) => {
          p.notes,
          t.order_no,
          t.barcode,
+         t.outlet_id AS source_outlet_id,
+         o.name AS source_outlet_name,
          c.name AS customer_name,
          COALESCE(NULLIF(TRIM(c.full_address), ''), NULLIF(TRIM(c.address), '')) AS customer_address,
          d.service_name,
@@ -182,6 +234,7 @@ export const getOvertimeDetail = async (req, res) => {
        FROM tr_item_progress p
        LEFT JOIN tr_transaction t ON t.id = p.transaction_id
        LEFT JOIN mst_customer c ON c.id = t.customer_id
+       LEFT JOIN mst_outlet o ON o.id = t.outlet_id
        LEFT JOIN tr_transaction_detail d ON d.id = p.transaction_detail_id
        LEFT JOIN mst_service s ON s.id = d.service_id
        LEFT JOIN mst_service_category cat ON cat.id = s.category_id
@@ -191,15 +244,12 @@ export const getOvertimeDetail = async (req, res) => {
     );
 
     const workItems = (progressRows || []).map((r) => {
-      const unit = String(r.unit || "").toLowerCase();
-      const isKg = r.category_code === "KILOAN" || unit === "kg";
+      const work = measureWork(r);
       return {
         ...r,
         qty_display: Number(r.qty) || 0,
-        qty_unit: r.unit || (isKg ? "kg" : "pcs"),
-        is_kg: isKg,
-        pcs_worked: Number(r.bag_qty_pcs) || Number(r.packing_qty_pcs) || (isKg ? 0 : Number(r.qty) || 0),
-        kg_worked: isKg ? Number(r.qty) || 0 : 0,
+        qty_unit: r.unit || (work.is_kg ? "kg" : "pcs"),
+        ...work,
       };
     });
 
