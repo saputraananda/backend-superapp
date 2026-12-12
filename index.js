@@ -103,6 +103,7 @@ import piutangDashboardCleanoxRoutes from "./routes/Cleanox/piutangDashboardClea
 import customerAgingCleanoxRoutes from "./routes/Cleanox/customerAgingCleanoxRoutes.js";
 import masterAgingServicesRoutes from "./routes/Cleanox/masterAgingServicesRoutes.js";
 import crossSellCleanoxRoutes from "./routes/Cleanox/crossSellCleanoxRoutes.js";
+import crmCleanoxRoutes from "./routes/Cleanox/crmCleanoxRoutes.js";
 import employeeWaschenRoutes from "./routes/MyWaschen/HRIS/employeeWaschenRoutes.js";
 import customerRoutes from "./routes/MyWaschen/Customers/CustomerRoutes.js";
 import membershipWaschenRoutes from "./routes/MyWaschen/Customers/MembershipRoutes.js";
@@ -469,6 +470,7 @@ app.use("/cleanox/piutang-dashboard", piutangDashboardCleanoxRoutes);
 app.use("/cleanox/customer-aging", customerAgingCleanoxRoutes);
 app.use("/cleanox/master-aging-services", masterAgingServicesRoutes);
 app.use("/cleanox/cross-sell", crossSellCleanoxRoutes);
+app.use("/cleanox/crm", crmCleanoxRoutes);
 app.get("/waschen/cutoff-years", requireAuthCutoffYears, getCutoffYears);
 app.use("/waschen/employees", employeeWaschenRoutes);
 app.use("/waschen/dashboard", dashboardWaschenRoutes);
