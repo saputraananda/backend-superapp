@@ -19,6 +19,7 @@ import {
   updateItemWorkStatus,
 } from "../../../controllers/MyWaschen/Transaction/HistoryController.js";
 import { getPaymentVoids, approvePaymentVoid, rejectPaymentVoid } from "../../../controllers/MyWaschen/Transaction/PaymentVoidController.js";
+import { transferItemToCleanox } from "../../../controllers/MyWaschen/Transaction/CleanoxTransferController.js";
 
 // Lampiran hapus nota & bukti approve refund tidak ditulis ke disk Alsa — diteruskan ke server POS
 // (/uploads/assets/delete-request, /uploads/assets/refund-approval)
@@ -68,5 +69,6 @@ router.patch("/:id/reject-delete", requireAuth, rejectDeleteTransaction);
 router.patch("/:id/fulfillment", updateFulfillment);
 router.put("/:id/fulfillment", updateFulfillment);
 router.patch("/:id/items/:itemId/status", updateItemWorkStatus);
+router.patch("/:id/items/:itemId/transfer-cleanox", requireAuth, transferItemToCleanox);
 
 export default router;
