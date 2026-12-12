@@ -1213,6 +1213,7 @@ export const getRefundRequests = async (req, res) => {
       customerName: r.customer_name,
       customerPhone: r.customer_phone,
       depositBalance: num(r.deposit_balance),
+      outletId: r.outlet_id,
       outletName: r.outlet_full_name || r.outlet_name,
     }));
 
