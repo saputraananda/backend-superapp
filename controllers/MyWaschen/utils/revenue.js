@@ -153,3 +153,39 @@ export async function getBackdateCashAdjust({ outletId, from, to = null }) {
   );
   return { cashIn: Number(rows?.[0]?.cash_in) || 0, cashOut: Number(rows?.[0]?.cash_out) || 0 };
 }
+
+/**
+ * Versi massal getBackdateCashAdjust: SATU query untuk banyak outlet, lalu hitung per rentang shift
+ * di JS (backdateAdjustFromRows). Hasil sama dengan getBackdateCashAdjust per shift.
+ * Waktu dari DB berupa teks WIB "YYYY-MM-DD HH:MM:SS" (dateStrings) → dibandingkan sebagai teks.
+ */
+export async function loadBackdateCashRows(outletIds = []) {
+  if (!outletIds.length) return [];
+  const [rows] = await safeMyWaschenQuery(
+    `SELECT t.outlet_id, pl.amount, pl.created_at, ${RECEIVED_AT_SQL("pl")} AS recv
+     FROM tr_payment_log pl
+     JOIN tr_transaction t ON t.id = pl.transaction_id
+     WHERE pl.notes LIKE '%[Backdate:%' AND pl.log_type IN ${REVENUE_LOG_TYPES} AND pl.amount > 0
+       AND ${TUNAI_SQL("pl.payment_method")}
+       AND t.outlet_id IN (${outletIds.map(() => "?").join(",")}) AND t.is_delete_requested = 0`,
+    outletIds
+  );
+  return rows;
+}
+
+export function backdateAdjustFromRows(rows, outletId, from, to = null) {
+  const until = to || "9999-12-31 23:59:59";
+  const inRange = (v) => v != null && String(v) >= String(from) && String(v) <= until;
+  let cashIn = 0;
+  let cashOut = 0;
+  for (const r of rows) {
+    // recv NULL → di SQL BETWEEN bernilai NULL → tidak dihitung di kedua sisi
+    if (Number(r.outlet_id) !== Number(outletId) || r.recv == null) continue;
+    const amount = Number(r.amount) || 0;
+    const recvIn = inRange(r.recv);
+    const createdIn = inRange(r.created_at);
+    if (recvIn && !createdIn) cashIn += amount;
+    if (createdIn && !recvIn) cashOut += amount;
+  }
+  return { cashIn, cashOut };
+}
