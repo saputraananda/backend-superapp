@@ -107,85 +107,15 @@ export async function getShiftRevenue(shift) {
        AND t.outlet_id = ? AND t.is_delete_requested = 0`,
     [from, until, shift.outlet_id]
   );
-  const adj = await getBackdateCashAdjust({ outletId: shift.outlet_id, from, to: until });
   return {
     tunai,
     nonTunai,
     total: tunai + nonTunai,
     nonRevenue: Number(nr?.[0]?.amount) || 0,
-    // Uang tunai fisik (laci / setoran) — beda dari revenue tunai hanya bila ada pelunasan tunai backdate
-    cashTunai: tunai + adj.cashIn - adj.cashOut,
-    backdateCashIn: adj.cashIn,
-    backdateCashOut: adj.cashOut,
+    // Uang tunai yang disetor = revenue tunai. Keputusan user 2026-12-16: tunai backdate ikut TANGGAL BAYAR juga untuk setoran (uang tunai disetor = revenue tunai rentang shift).
+    cashTunai: tunai,
+    backdateCashIn: 0,
+    backdateCashOut: 0,
   };
 }
 
-/**
- * Waktu uang benar-benar diterima/diinput (sama dengan POS utils/revenue.js). Pelunasan backdate:
- * created_at = tanggal bayar (revenue), waktu input asli ada di catatan "[Backdate: dibayar …, diinput …]".
- */
-export const RECEIVED_AT_SQL = (a = "pl") => `(CASE WHEN ${a}.notes LIKE '%[Backdate:%diinput %' THEN COALESCE(
-    STR_TO_DATE(SUBSTRING(${a}.notes, LOCATE('diinput ', ${a}.notes) + 8, 19), '%Y-%m-%d %H:%i:%s'),
-    STR_TO_DATE(SUBSTRING(${a}.notes, LOCATE('diinput ', ${a}.notes) + 8, 16), '%Y-%m-%d %H:%i')
-  ) ELSE ${a}.created_at END)`;
-
-/**
- * Pelunasan TUNAI backdate (keputusan user 2026-12-08): revenue ikut tanggal bayar, uangnya tetap kas
- * laci & wajib setor di shift saat diinput.
- * cashIn  = tunai backdate yang DIINPUT di rentang ini tapi revenue-nya di tanggal lain.
- * cashOut = tunai backdate yang revenue-nya di rentang ini tapi diinput di luar rentang.
- */
-export async function getBackdateCashAdjust({ outletId, from, to = null }) {
-  const until = to || "9999-12-31 23:59:59";
-  const [rows] = await safeMyWaschenQuery(
-    `SELECT
-       COALESCE(SUM(CASE WHEN x.recv BETWEEN ? AND ? AND NOT (x.created_at BETWEEN ? AND ?) THEN x.amount END), 0) AS cash_in,
-       COALESCE(SUM(CASE WHEN x.created_at BETWEEN ? AND ? AND NOT (x.recv BETWEEN ? AND ?) THEN x.amount END), 0) AS cash_out
-     FROM (
-       SELECT pl.amount, pl.created_at, ${RECEIVED_AT_SQL("pl")} AS recv
-       FROM tr_payment_log pl
-       JOIN tr_transaction t ON t.id = pl.transaction_id
-       WHERE pl.notes LIKE '%[Backdate:%' AND pl.log_type IN ${REVENUE_LOG_TYPES} AND pl.amount > 0
-         AND ${TUNAI_SQL("pl.payment_method")}
-         AND t.outlet_id = ? AND t.is_delete_requested = 0
-     ) x`,
-    [from, until, from, until, from, until, from, until, outletId]
-  );
-  return { cashIn: Number(rows?.[0]?.cash_in) || 0, cashOut: Number(rows?.[0]?.cash_out) || 0 };
-}
-
-/**
- * Versi massal getBackdateCashAdjust: SATU query untuk banyak outlet, lalu hitung per rentang shift
- * di JS (backdateAdjustFromRows). Hasil sama dengan getBackdateCashAdjust per shift.
- * Waktu dari DB berupa teks WIB "YYYY-MM-DD HH:MM:SS" (dateStrings) → dibandingkan sebagai teks.
- */
-export async function loadBackdateCashRows(outletIds = []) {
-  if (!outletIds.length) return [];
-  const [rows] = await safeMyWaschenQuery(
-    `SELECT t.outlet_id, pl.amount, pl.created_at, ${RECEIVED_AT_SQL("pl")} AS recv
-     FROM tr_payment_log pl
-     JOIN tr_transaction t ON t.id = pl.transaction_id
-     WHERE pl.notes LIKE '%[Backdate:%' AND pl.log_type IN ${REVENUE_LOG_TYPES} AND pl.amount > 0
-       AND ${TUNAI_SQL("pl.payment_method")}
-       AND t.outlet_id IN (${outletIds.map(() => "?").join(",")}) AND t.is_delete_requested = 0`,
-    outletIds
-  );
-  return rows;
-}
-
-export function backdateAdjustFromRows(rows, outletId, from, to = null) {
-  const until = to || "9999-12-31 23:59:59";
-  const inRange = (v) => v != null && String(v) >= String(from) && String(v) <= until;
-  let cashIn = 0;
-  let cashOut = 0;
-  for (const r of rows) {
-    // recv NULL → di SQL BETWEEN bernilai NULL → tidak dihitung di kedua sisi
-    if (Number(r.outlet_id) !== Number(outletId) || r.recv == null) continue;
-    const amount = Number(r.amount) || 0;
-    const recvIn = inRange(r.recv);
-    const createdIn = inRange(r.created_at);
-    if (recvIn && !createdIn) cashIn += amount;
-    if (createdIn && !recvIn) cashOut += amount;
-  }
-  return { cashIn, cashOut };
-}

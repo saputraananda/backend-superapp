@@ -1,6 +1,6 @@
 import { safeMyWaschenQuery, safeQuery } from "../../../db/pool.js";
 import { posFileUrl } from "../utils/waschenPosUpload.js";
-import { backdateAdjustFromRows, getShiftPaymentFrom, getShiftRevenue, isTunaiMethod, isNonRevenueMethod, loadBackdateCashRows, REVENUE_LOG_TYPES } from "../utils/revenue.js";
+import { getShiftPaymentFrom, getShiftRevenue, isTunaiMethod, isNonRevenueMethod, REVENUE_LOG_TYPES } from "../utils/revenue.js";
 
 /** Batas upload bukti setoran tunai: H+1 dari tanggal closing (sama dengan POS). */
 const DEPOSIT_DUE_DAYS = 1;
@@ -240,7 +240,7 @@ async function buildShiftList(rows, nameMap, { withTransactions = true } = {}) {
   const shiftIds = rows.map((r) => r.id);
 
   // 2) Log pembayaran, nota lama tanpa log, verifikasi kasir — sekaligus untuk semua shift
-  const [[logs], [legacy], [verifies], backdateRows] = await Promise.all([
+  const [[logs], [legacy], [verifies]] = await Promise.all([
     safeMyWaschenQuery(
       `SELECT pl.transaction_id, pl.amount, pl.payment_method, pl.created_at,
               t.outlet_id, t.order_no, t.payment_status, t.cashier_employee_id,
@@ -272,8 +272,6 @@ async function buildShiftList(rows, nameMap, { withTransactions = true } = {}) {
        WHERE shift_id IN (${inList(shiftIds)})`,
       shiftIds
     ),
-    // Pelunasan tunai backdate: satu query untuk semua outlet (dulu satu query per shift)
-    loadBackdateCashRows(outletIds),
   ]);
   const creatorNames = withTransactions ? await getEmployeeNameMap(logs.map((l) => l.cashier_employee_id)) : {};
   const verifyMap = new Map(verifies.map((v) => [`${v.shift_id}:${v.transaction_id}`, v]));
@@ -328,10 +326,10 @@ async function buildShiftList(rows, nameMap, { withTransactions = true } = {}) {
       })
       .sort((a, b) => (a.lastPaidAt < b.lastPaidAt ? -1 : a.lastPaidAt > b.lastPaidAt ? 1
         : String(a.orderNo).localeCompare(String(b.orderNo))));
-    const adj = backdateAdjustFromRows(backdateRows, oid, from, to === FAR_FUTURE ? null : to);
     const enriched = await enrichShiftRow(row, nameMap, {
       tunai, nonTunai, total: tunai + nonTunai, nonRevenue,
-      cashTunai: tunai + adj.cashIn - adj.cashOut, backdateCashIn: adj.cashIn, backdateCashOut: adj.cashOut,
+      // Setoran tunai = revenue tunai (tunai backdate ikut tanggal bayar, keputusan user 2026-12-16)
+      cashTunai: tunai, backdateCashIn: 0, backdateCashOut: 0,
     });
     return withTransactions ? { ...enriched, transactions } : enriched;
   }));
