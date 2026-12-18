@@ -9,8 +9,9 @@ import { addMonths, fillSalesTargets, loadExplicitSalesTargets, toYm } from "../
  *   - Revenue : ringkasan revenue, tren harian, performa per outlet vs target (Master Outlet)
  *   - Piutang : nota belum lunas (Outstanding + DP) beserta umur piutang
  *
- * Revenue = uang masuk dari pembayaran nota (DP/Lunas/Pelunasan) pada tanggal bayar, 100% (tanpa bagi
- * hasil Cleanox) — sama dengan POS (lihat ../utils/revenue.js). Nota diajukan hapus tidak dihitung.
+ * Revenue = uang masuk dari pembayaran nota (DP/Lunas/Pelunasan) pada tanggal bayar — sama dengan POS
+ * (lihat ../utils/revenue.js) — DIKURANGI bagian Cleanox 70% (keputusan user 2026-12-18, sama dengan
+ * Total Sales Portal). Nota diajukan hapus tidak dihitung.
  */
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -86,7 +87,9 @@ export const getRevenueDashboard = async (req, res) => {
     }
     const fromSql = `FROM (${REVENUE_PAYMENTS_SQL}) rp JOIN tr_transaction t ON t.id = rp.transaction_id`;
     // Dengan Deposit: pembayaran Potong Saldo Member/Deposit bernilai 0 (uangnya sudah dihitung saat top up)
-    const AMT = revenueAmountSql(withDeposit);
+    const GROSS = revenueAmountSql(withDeposit);
+    // Revenue dashboard = bagian Waschen (nota Cleanox hanya 30%, sama dengan Total Sales Portal)
+    const AMT = `(${GROSS} * ${WASCHEN_SHARE("t")})`;
     const whereSql = where.join(" AND ");
 
     const [[summaryRows], [dailyRows], [outletRevRows], [outletRows], explicitTargets] = await Promise.all([
@@ -95,8 +98,8 @@ export const getRevenueDashboard = async (req, res) => {
                 COALESCE(SUM(${AMT}), 0) AS revenue,
                 COALESCE(SUM(CASE WHEN ${TUNAI_SQL("rp.method")} THEN ${AMT} ELSE 0 END), 0) AS revenue_tunai,
                 COALESCE(SUM(CASE WHEN ${TUNAI_SQL("rp.method")} THEN 0 ELSE ${AMT} END), 0) AS revenue_non_tunai,
-                -- Porsi Cleanox (70%) dari nota Cleanox: revenue di sini tetap penuh, Total Sales Portal hanya 30%
-                COALESCE(SUM(${AMT} * (1 - ${WASCHEN_SHARE("t")})), 0) AS cleanox_cut,
+                -- Porsi Cleanox (70%) dari nota Cleanox — sudah dikurangkan dari revenue di atas (info saja)
+                COALESCE(SUM(${GROSS} * (1 - ${WASCHEN_SHARE("t")})), 0) AS cleanox_cut,
                 COUNT(DISTINCT CASE WHEN ${WASCHEN_SHARE("t")} < 1 THEN rp.transaction_id END) AS cleanox_nota_count
          ${fromSql} WHERE ${whereSql}`,
         params

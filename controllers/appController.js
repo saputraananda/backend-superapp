@@ -120,7 +120,8 @@ export const getSalesStats = async (req, res) => {
     const from = `${ymd(start)} 00:00:00`;
     const to = `${ymd(now)} 23:59:59`;
     const [actualRows] = await safeMyWaschenQuery(
-      `SELECT t.outlet_id, SUM(${revenueAmountSql(true)} * ${WASCHEN_SHARE("t")}) AS actual_sales
+      `SELECT t.outlet_id, SUM(${revenueAmountSql(true)}) AS actual_sales,
+              SUM(${revenueAmountSql(true)} * (1 - ${WASCHEN_SHARE("t")})) AS cleanox_cut
        FROM (${REVENUE_PAYMENTS_SQL}) rp
        JOIN tr_transaction t ON t.id = rp.transaction_id
        WHERE t.is_delete_requested = 0
@@ -128,6 +129,9 @@ export const getSalesStats = async (req, res) => {
       revenuePaymentParams(from, to)
     );
     const actualByOutlet = new Map(actualRows.map((r) => [Number(r.outlet_id), Number(r.actual_sales) || 0]));
+    // Portal = penuh, TERMASUK bagian Cleanox by Waschen 70% (keputusan user 2026-12-18); nominalnya ditampilkan sebagai info.
+    // Dashboard Revenue My Waschen tetap tanpa bagian Cleanox.
+    const cleanoxCut = actualRows.reduce((a, r) => a + (Number(r.cleanox_cut) || 0), 0);
     // Uang masuk top up Membership / Deposit periode ini ikut Total Sales (bukan KOL / Kompensasi / Partnership)
     const topupRows = await loadTopupRows(from, to);
     let topupTotal = 0;
@@ -167,6 +171,7 @@ export const getSalesStats = async (req, res) => {
       data: {
         actual_sales: totalActual,
         topup_sales: Math.round(topupTotal),
+        cleanox_cut: Math.round(cleanoxCut),
         target_bulanan: totalTarget,
         percentage,
         sales_growth: Number(salesGrowth.toFixed(2)),
