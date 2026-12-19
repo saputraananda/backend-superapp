@@ -1,6 +1,6 @@
 import { safeMyWaschenQuery, safeQuery } from "../../../db/pool.js";
 import { posFileUrl } from "../utils/waschenPosUpload.js";
-import { getBackdateCashAdjust, getShiftPaymentFrom, getShiftRevenue, isTunaiMethod, isNonRevenueMethod, REVENUE_LOG_TYPES } from "../utils/revenue.js";
+import { getShiftPaymentFrom, getShiftRevenue, isTunaiMethod, isNonRevenueMethod, REVENUE_LOG_TYPES } from "../utils/revenue.js";
 
 /** Batas upload bukti setoran tunai: H+1 dari tanggal closing (sama dengan POS). */
 const DEPOSIT_DUE_DAYS = 1;
@@ -199,7 +199,7 @@ const inList = (arr) => arr.map(() => "?").join(",");
  * - Daftar nota = log DP/Lunas/Pelunasan per nota di rentang shift.
  * Waktu dari DB berupa teks WIB "YYYY-MM-DD HH:MM:SS" (dateStrings) → dibandingkan sebagai teks.
  */
-async function buildShiftList(rows, nameMap) {
+async function buildShiftList(rows, nameMap, { withTransactions = true } = {}) {
   if (!rows.length) return [];
   const outletIds = [...new Set(rows.map((r) => Number(r.outlet_id)))];
   const minOpened = rows.reduce((m, r) => (r.opened_at < m ? r.opened_at : m), rows[0].opened_at);
@@ -273,7 +273,7 @@ async function buildShiftList(rows, nameMap) {
       shiftIds
     ),
   ]);
-  const creatorNames = await getEmployeeNameMap(logs.map((l) => l.cashier_employee_id));
+  const creatorNames = withTransactions ? await getEmployeeNameMap(logs.map((l) => l.cashier_employee_id)) : {};
   const verifyMap = new Map(verifies.map((v) => [`${v.shift_id}:${v.transaction_id}`, v]));
 
   return Promise.all(rows.map(async (row, idx) => {
@@ -305,7 +305,7 @@ async function buildShiftList(rows, nameMap) {
       if (isNonRevenueMethod(g.payment_method)) nonRevenue += amount;
       else if (isTunaiMethod(g.payment_method)) tunai += amount; else nonTunai += amount;
     }
-    const transactions = [...byTxn.entries()]
+    const transactions = !withTransactions ? [] : [...byTxn.entries()]
       .map(([txnId, t]) => {
         const v = verifyMap.get(`${row.id}:${txnId}`);
         return {
@@ -326,12 +326,12 @@ async function buildShiftList(rows, nameMap) {
       })
       .sort((a, b) => (a.lastPaidAt < b.lastPaidAt ? -1 : a.lastPaidAt > b.lastPaidAt ? 1
         : String(a.orderNo).localeCompare(String(b.orderNo))));
-    const adj = await getBackdateCashAdjust({ outletId: oid, from, to });
     const enriched = await enrichShiftRow(row, nameMap, {
       tunai, nonTunai, total: tunai + nonTunai, nonRevenue,
-      cashTunai: tunai + adj.cashIn - adj.cashOut, backdateCashIn: adj.cashIn, backdateCashOut: adj.cashOut,
+      // Setoran tunai = revenue tunai (tunai backdate ikut tanggal bayar, keputusan user 2026-12-16)
+      cashTunai: tunai, backdateCashIn: 0, backdateCashOut: 0,
     });
-    return { ...enriched, transactions };
+    return withTransactions ? { ...enriched, transactions } : enriched;
   }));
 }
 
@@ -388,10 +388,11 @@ export async function getCashDepositList(req, res) {
     const dateFrom = String(req.query.dateFrom || today).slice(0, 10);
     const dateTo = String(req.query.dateTo || dateFrom).slice(0, 10);
 
-    const params = [dateFrom, dateTo];
+    // Rentang closed_at tanpa DATE() supaya index closed_at bisa dipakai (teks WIB, dateStrings)
+    const params = [`${dateFrom} 00:00:00`, `${dateTo} 23:59:59`];
     let sql = `${SHIFT_SELECT}
       WHERE s.status = 'Closed' AND s.close_type = 'Final' AND s.closed_at IS NOT NULL
-        AND DATE(s.closed_at) >= ? AND DATE(s.closed_at) <= ?`;
+        AND s.closed_at >= ? AND s.closed_at <= ?`;
     if (outletIds.length) {
       sql += ` AND s.outlet_id IN (${outletIds.map(() => "?").join(",")})`;
       params.push(...outletIds);
@@ -402,10 +403,10 @@ export async function getCashDepositList(req, res) {
     const nameMap = await getEmployeeNameMap(
       rows.flatMap((r) => [r.cashier_employee_id, r.closed_by_employee_id, r.deposit_uploaded_by])
     );
-    const data = [];
-    for (const row of rows) {
-      data.push({ ...(await enrichShiftRow(row, nameMap)), closeDate: wibDateKey(row.closed_at) });
-    }
+    // Semua shift dihitung sekaligus (beberapa query besar). Dulu 4 query PER shift secara berurutan
+    // → satu cutoff (±135 shift) butuh ±150 detik.
+    const list = await buildShiftList(rows, nameMap, { withTransactions: false });
+    const data = list.map((item, i) => ({ ...item, closeDate: wibDateKey(rows[i].closed_at) }));
 
     return res.json({ success: true, data, meta: { outletIds, dateFrom, dateTo, total: data.length } });
   } catch (err) {

@@ -1,5 +1,6 @@
 import { safeMyWaschenQuery } from "../../../db/pool.js";
 import { posFileUrl } from "../utils/waschenPosUpload.js";
+import { loadTopupDetail } from "../utils/topupRevenue.js";
 
 /** Membership terbaru (non-Cancelled) per customer — definisi "member" sama dengan Data Customer. */
 const LATEST_MEMBERSHIP = `
@@ -152,6 +153,41 @@ export const getMembershipPayments = async (req, res) => {
     });
   } catch (err) {
     console.error("getMembershipPayments error:", err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * GET /waschen/memberships/topups?dateFrom=&dateTo=&outletId= — siapa saja yang top up Membership / Deposit
+ * pada periode (tanggal top up, outlet tempat top up) + total uang masuk. Tanpa tanggal = semua periode.
+ * Aturan sama dengan sales "Dengan Deposit": bonus saldo, KOL, Kompensasi, Partnership tidak dihitung.
+ */
+export const getMembershipTopups = async (req, res) => {
+  try {
+    const dateFrom = String(req.query.dateFrom || "").trim().slice(0, 10);
+    const dateTo = String(req.query.dateTo || "").trim().slice(0, 10);
+    const outletIds = String(req.query.outletId || "").split(",").map(Number).filter((n) => n > 0);
+    const rows = await loadTopupDetail(
+      dateFrom ? `${dateFrom} 00:00:00` : null,
+      dateTo ? `${dateTo} 23:59:59` : null,
+      outletIds
+    );
+    const sum = (list) => list.reduce((a, r) => a + r.amount, 0);
+    const member = rows.filter((r) => r.wallet === "Member");
+    const deposit = rows.filter((r) => r.wallet === "Deposit");
+    res.json({
+      success: true,
+      data: rows,
+      meta: {
+        total: sum(rows),
+        count: rows.length,
+        customers: new Set(rows.map((r) => r.customer_id)).size,
+        member: { total: sum(member), count: member.length },
+        deposit: { total: sum(deposit), count: deposit.length },
+      },
+    });
+  } catch (err) {
+    console.error("getMembershipTopups error:", err);
     res.status(500).json({ success: false, message: err.message });
   }
 };

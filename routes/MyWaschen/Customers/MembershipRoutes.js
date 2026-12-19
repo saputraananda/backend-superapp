@@ -2,7 +2,7 @@ import path from "path";
 import express from "express";
 import multer from "multer";
 import { requireAuth } from "../../../middleware/auth.js";
-import { getMemberships, getMembershipPayments } from "../../../controllers/MyWaschen/Customers/MembershipController.js";
+import { getMemberships, getMembershipPayments, getMembershipTopups } from "../../../controllers/MyWaschen/Customers/MembershipController.js";
 import { activateMembership, getMembershipPaymentMethods } from "../../../controllers/MyWaschen/Customers/MembershipActivateController.js";
 
 const router = express.Router();
@@ -23,6 +23,7 @@ router.post("/activate", requireAuth, (req, res, next) => proofUpload(req, res, 
   : next())), activateMembership);
 
 router.get("/", getMemberships);
+router.get("/topups", getMembershipTopups);
 router.get("/payment-methods", requireAuth, getMembershipPaymentMethods);
 router.get("/:customerId/payments", getMembershipPayments);
 

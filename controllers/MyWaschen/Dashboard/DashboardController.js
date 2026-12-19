@@ -1,6 +1,7 @@
 import { safeMyWaschenQuery } from "../../../db/pool.js";
 import { defaultCutoffDateRange } from "../utils/cutoffHelpers.js";
 import { REVENUE_PAYMENTS_SQL, revenuePaymentParams, TUNAI_SQL, WASCHEN_SHARE } from "../utils/revenue.js";
+import { loadTopupRows, isTunaiTopup, revenueAmountSql } from "../utils/topupRevenue.js";
 import { addMonths, fillSalesTargets, loadExplicitSalesTargets, toYm } from "../utils/targetWaschen.js";
 
 /**
@@ -8,8 +9,9 @@ import { addMonths, fillSalesTargets, loadExplicitSalesTargets, toYm } from "../
  *   - Revenue : ringkasan revenue, tren harian, performa per outlet vs target (Master Outlet)
  *   - Piutang : nota belum lunas (Outstanding + DP) beserta umur piutang
  *
- * Revenue = uang masuk dari pembayaran nota (DP/Lunas/Pelunasan) pada tanggal bayar, 100% (tanpa bagi
- * hasil Cleanox) — sama dengan POS (lihat ../utils/revenue.js). Nota diajukan hapus tidak dihitung.
+ * Revenue = uang masuk dari pembayaran nota (DP/Lunas/Pelunasan) pada tanggal bayar — sama dengan POS
+ * (lihat ../utils/revenue.js) — DIKURANGI bagian Cleanox 70% (keputusan user 2026-12-18, sama dengan
+ * Total Sales Portal). Nota diajukan hapus tidak dihitung.
  */
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -61,7 +63,9 @@ function resolveRange(q) {
 /* ═══════════════════════════ REVENUE ═══════════════════════════ */
 
 /**
- * GET /waschen/dashboard/revenue?outletId=1,4&dateFrom=&dateTo=
+ * GET /waschen/dashboard/revenue?outletId=1,4&dateFrom=&dateTo=&withDeposit=1
+ * withDeposit (default 1): revenue ikut uang masuk top up Membership / Deposit pada periode itu
+ * (bukan KOL / Kompensasi / Partnership) — lihat ../utils/topupRevenue.js.
  * Target per outlet dibagi rata per hari dalam periode cutoff-nya, jadi rentang tanggal bebas
  * (lintas bulan) tetap punya target periode & target s.d hari ini yang benar.
  */
@@ -69,6 +73,7 @@ export const getRevenueDashboard = async (req, res) => {
   try {
     const { dateFrom, dateTo } = resolveRange(req.query);
     const outletIds = parseOutletIds(req.query.outletId);
+    const withDeposit = !["0", "false", "no"].includes(String(req.query.withDeposit ?? "1").toLowerCase());
     const today = todayWib();
     const lastDay = dateTo < today ? dateTo : today; // "s.d hari ini"
 
@@ -81,31 +86,35 @@ export const getRevenueDashboard = async (req, res) => {
       params.push(outletIds);
     }
     const fromSql = `FROM (${REVENUE_PAYMENTS_SQL}) rp JOIN tr_transaction t ON t.id = rp.transaction_id`;
+    // Dengan Deposit: pembayaran Potong Saldo Member/Deposit bernilai 0 (uangnya sudah dihitung saat top up)
+    const GROSS = revenueAmountSql(withDeposit);
+    // Revenue dashboard = bagian Waschen (nota Cleanox hanya 30%, sama dengan Total Sales Portal)
+    const AMT = `(${GROSS} * ${WASCHEN_SHARE("t")})`;
     const whereSql = where.join(" AND ");
 
     const [[summaryRows], [dailyRows], [outletRevRows], [outletRows], explicitTargets] = await Promise.all([
       safeMyWaschenQuery(
         `SELECT COUNT(DISTINCT rp.transaction_id) AS nota_count,
-                COALESCE(SUM(rp.amount), 0) AS revenue,
-                COALESCE(SUM(CASE WHEN ${TUNAI_SQL("rp.method")} THEN rp.amount ELSE 0 END), 0) AS revenue_tunai,
-                COALESCE(SUM(CASE WHEN ${TUNAI_SQL("rp.method")} THEN 0 ELSE rp.amount END), 0) AS revenue_non_tunai,
-                -- Porsi Cleanox (70%) dari nota Cleanox: revenue di sini tetap penuh, Total Sales Portal hanya 30%
-                COALESCE(SUM(rp.amount * (1 - ${WASCHEN_SHARE("t")})), 0) AS cleanox_cut,
+                COALESCE(SUM(${AMT}), 0) AS revenue,
+                COALESCE(SUM(CASE WHEN ${TUNAI_SQL("rp.method")} THEN ${AMT} ELSE 0 END), 0) AS revenue_tunai,
+                COALESCE(SUM(CASE WHEN ${TUNAI_SQL("rp.method")} THEN 0 ELSE ${AMT} END), 0) AS revenue_non_tunai,
+                -- Porsi Cleanox (70%) dari nota Cleanox — sudah dikurangkan dari revenue di atas (info saja)
+                COALESCE(SUM(${GROSS} * (1 - ${WASCHEN_SHARE("t")})), 0) AS cleanox_cut,
                 COUNT(DISTINCT CASE WHEN ${WASCHEN_SHARE("t")} < 1 THEN rp.transaction_id END) AS cleanox_nota_count
          ${fromSql} WHERE ${whereSql}`,
         params
       ),
       safeMyWaschenQuery(
         `SELECT DATE_FORMAT(rp.paid_at, '%Y-%m-%d') AS day,
-                COALESCE(SUM(rp.amount), 0) AS revenue,
-                COALESCE(SUM(CASE WHEN ${TUNAI_SQL("rp.method")} THEN rp.amount ELSE 0 END), 0) AS tunai,
+                COALESCE(SUM(${AMT}), 0) AS revenue,
+                COALESCE(SUM(CASE WHEN ${TUNAI_SQL("rp.method")} THEN ${AMT} ELSE 0 END), 0) AS tunai,
                 COUNT(DISTINCT rp.transaction_id) AS nota_count
          ${fromSql} WHERE ${whereSql}
          GROUP BY day ORDER BY day`,
         params
       ),
       safeMyWaschenQuery(
-        `SELECT t.outlet_id, COALESCE(SUM(rp.amount), 0) AS revenue, COUNT(DISTINCT rp.transaction_id) AS nota_count
+        `SELECT t.outlet_id, COALESCE(SUM(${AMT}), 0) AS revenue, COUNT(DISTINCT rp.transaction_id) AS nota_count
          ${fromSql} WHERE ${whereSql}
          GROUP BY t.outlet_id`,
         params
@@ -118,6 +127,23 @@ export const getRevenueDashboard = async (req, res) => {
       ),
       loadExplicitSalesTargets(),
     ]);
+
+    // Top up Membership / Deposit (opsional) — ditambahkan ke revenue harian, per outlet & ringkasan
+    const topups = withDeposit ? await loadTopupRows(from, to, outletIds) : [];
+    const topupDaily = new Map();
+    const topupByOutlet = new Map();
+    let topupTotal = 0;
+    let topupTunai = 0;
+    for (const t of topups) {
+      const tunai = isTunaiTopup(t.method) ? t.amount : 0;
+      topupTotal += t.amount;
+      topupTunai += tunai;
+      const d = topupDaily.get(t.day) || { amount: 0, tunai: 0 };
+      d.amount += t.amount;
+      d.tunai += tunai;
+      topupDaily.set(t.day, d);
+      topupByOutlet.set(t.outlet_id, (topupByOutlet.get(t.outlet_id) || 0) + t.amount);
+    }
 
     // Target efektif per (outlet, periode cutoff) — termasuk periode kosong yang ikut periode sebelumnya
     const lastYm = cutoffYmOf(dateTo);
@@ -140,11 +166,13 @@ export const getRevenueDashboard = async (req, res) => {
     for (let i = 0; i < totalDays; i += 1) {
       const day = addDays(dateFrom, i);
       const row = dailyMap.get(day);
+      const tu = topupDaily.get(day);
       const target = outletRows.reduce((s, o) => s + dailyTargetOf(o.id, day), 0);
       trend.push({
         date: day,
-        revenue: day > today ? null : Number(row?.revenue) || 0,
-        tunai: day > today ? null : Number(row?.tunai) || 0,
+        revenue: day > today ? null : (Number(row?.revenue) || 0) + (tu?.amount || 0),
+        tunai: day > today ? null : (Number(row?.tunai) || 0) + (tu?.tunai || 0),
+        topup: day > today ? null : tu?.amount || 0,
         nota_count: Number(row?.nota_count) || 0,
         target: Math.round(target),
       });
@@ -161,12 +189,14 @@ export const getRevenueDashboard = async (req, res) => {
         if (day <= lastDay) targetToDate += dt;
       }
       const rev = revByOutlet.get(Number(o.id));
-      const revenue = Number(rev?.revenue) || 0;
+      const topup = topupByOutlet.get(Number(o.id)) || 0;
+      const revenue = (Number(rev?.revenue) || 0) + topup;
       return {
         outlet_id: Number(o.id),
         outlet_code: o.outlet_code,
         outlet_name: o.full_name || o.name,
         revenue,
+        topup,
         nota_count: Number(rev?.nota_count) || 0,
         target_period: Math.round(targetPeriod),
         target_to_date: Math.round(targetToDate),
@@ -179,15 +209,18 @@ export const getRevenueDashboard = async (req, res) => {
     const s = summaryRows[0] || {};
     const targetPeriod = outlets.reduce((a, o) => a + o.target_period, 0);
     const targetToDate = outlets.reduce((a, o) => a + o.target_to_date, 0);
-    const revenue = Number(s.revenue) || 0;
+    const revenue = (Number(s.revenue) || 0) + topupTotal;
 
     res.json({
       success: true,
       data: {
         summary: {
           revenue,
-          revenue_tunai: Number(s.revenue_tunai) || 0,
-          revenue_non_tunai: Number(s.revenue_non_tunai) || 0,
+          revenue_tunai: (Number(s.revenue_tunai) || 0) + topupTunai,
+          revenue_non_tunai: (Number(s.revenue_non_tunai) || 0) + (topupTotal - topupTunai),
+          revenue_nota: Number(s.revenue) || 0,
+          topup: Math.round(topupTotal),
+          topup_count: topups.length,
           nota_count: Number(s.nota_count) || 0,
           cleanox_cut: Math.round(Number(s.cleanox_cut) || 0),
           cleanox_nota_count: Number(s.cleanox_nota_count) || 0,
@@ -198,7 +231,7 @@ export const getRevenueDashboard = async (req, res) => {
         },
         trend,
         outlets,
-        meta: { dateFrom, dateTo, today, totalDays, elapsedDays },
+        meta: { dateFrom, dateTo, today, totalDays, elapsedDays, withDeposit },
       },
     });
   } catch (err) {

@@ -25,6 +25,31 @@ async function ensureBackdateTable() {
       KEY \`idx_changed_at\` (\`changed_at\`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
+  // Outlet yang boleh backdate (keputusan user 2026-12-16): JSON array id outlet, NULL = semua outlet
+  for (const table of ["mst_payment_backdate", "mst_payment_backdate_log"]) {
+    const [cols] = await safeMyWaschenQuery(
+      `SELECT 1 FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = 'outlet_ids' LIMIT 1`,
+      [table]
+    );
+    if (!cols.length) {
+      await safeMyWaschenQuery(
+        `ALTER TABLE \`${table}\` ADD COLUMN \`outlet_ids\` TEXT NULL COMMENT 'JSON array id outlet yang boleh backdate; NULL = semua outlet'`
+      );
+    }
+  }
+}
+
+/** "[1,7]" → [1,7]; NULL/kosong/rusak → null (= semua outlet). */
+function parseOutletIds(raw) {
+  if (raw == null || raw === "") return null;
+  try {
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return null;
+    return [...new Set(arr.map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b);
+  } catch {
+    return null;
+  }
 }
 
 /** Admin yang sedang login (session Super App): nama lengkap karyawan, fallback username/email. */
@@ -55,19 +80,25 @@ const backdateTableReady = ensureBackdateTable().catch((err) => {
 export const getPaymentSettings = async (req, res) => {
   try {
     await backdateTableReady;
-    const [[rows], [logs]] = await Promise.all([
-      safeMyWaschenQuery("SELECT is_active, updated_by, updated_at FROM mst_payment_backdate WHERE id = 1 LIMIT 1"),
+    const [[rows], [logs], [outlets]] = await Promise.all([
+      safeMyWaschenQuery("SELECT is_active, outlet_ids, updated_by, updated_at FROM mst_payment_backdate WHERE id = 1 LIMIT 1"),
       safeMyWaschenQuery(
-        "SELECT id, is_active, changed_by, changed_at FROM mst_payment_backdate_log ORDER BY changed_at DESC, id DESC LIMIT 50"
+        "SELECT id, is_active, outlet_ids, changed_by, changed_at FROM mst_payment_backdate_log ORDER BY changed_at DESC, id DESC LIMIT 50"
+      ),
+      safeMyWaschenQuery(
+        "SELECT id, name FROM mst_outlet WHERE COALESCE(is_active, 1) = 1 ORDER BY name"
       ),
     ]);
     res.json({
       success: true,
       data: {
         allow_backdate_payment: Number(rows[0]?.is_active) === 1 ? 1 : 0,
+        // null = semua outlet; array = hanya outlet ini yang boleh backdate
+        outlet_ids: parseOutletIds(rows[0]?.outlet_ids),
+        outlets,
         updated_by: rows[0]?.updated_by || null,
         updated_at: rows[0]?.updated_at || null,
-        logs,
+        logs: logs.map((l) => ({ ...l, outlet_ids: parseOutletIds(l.outlet_ids) })),
       },
     });
   } catch (err) {
@@ -82,26 +113,40 @@ export const updatePaymentSettings = async (req, res) => {
     const enabled = req.body?.allow_backdate_payment ? 1 : 0;
     const { by, byId } = await sessionActor(req);
 
-    const [cur] = await safeMyWaschenQuery("SELECT is_active FROM mst_payment_backdate WHERE id = 1 LIMIT 1");
-    const changed = Number(cur[0]?.is_active ?? 0) !== enabled || !cur.length;
+    const [cur] = await safeMyWaschenQuery("SELECT is_active, outlet_ids FROM mst_payment_backdate WHERE id = 1 LIMIT 1");
+    // outlet_ids tidak dikirim = tetap seperti sekarang; null = semua outlet; array = outlet tertentu
+    let outletIds = parseOutletIds(cur[0]?.outlet_ids);
+    if (Object.prototype.hasOwnProperty.call(req.body || {}, "outlet_ids")) {
+      const v = req.body.outlet_ids;
+      outletIds = v == null ? null : parseOutletIds(JSON.stringify(Array.isArray(v) ? v : []));
+      if (Array.isArray(outletIds) && !outletIds.length) {
+        return res.status(400).json({ success: false, message: "Pilih minimal satu outlet, atau pilih Semua Outlet" });
+      }
+    }
+    const outletJson = outletIds ? JSON.stringify(outletIds) : null;
+    const changed = !cur.length
+      || Number(cur[0]?.is_active ?? 0) !== enabled
+      || JSON.stringify(parseOutletIds(cur[0]?.outlet_ids)) !== JSON.stringify(outletIds);
 
     await safeMyWaschenQuery(
-      `INSERT INTO mst_payment_backdate (id, is_active, updated_by)
-       VALUES (1, ?, ?)
-       ON DUPLICATE KEY UPDATE is_active = VALUES(is_active), updated_by = VALUES(updated_by), updated_at = NOW()`,
-      [enabled, by]
+      `INSERT INTO mst_payment_backdate (id, is_active, outlet_ids, updated_by)
+       VALUES (1, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE is_active = VALUES(is_active), outlet_ids = VALUES(outlet_ids),
+         updated_by = VALUES(updated_by), updated_at = NOW()`,
+      [enabled, outletJson, by]
     );
-    // Catat hanya bila status benar-benar berubah (klik ganda tidak menggandakan log)
+    // Catat hanya bila status / daftar outlet benar-benar berubah (klik ganda tidak menggandakan log)
     if (changed) {
       await safeMyWaschenQuery(
-        "INSERT INTO mst_payment_backdate_log (is_active, changed_by_id, changed_by) VALUES (?, ?, ?)",
-        [enabled, byId != null ? String(byId) : null, by]
+        "INSERT INTO mst_payment_backdate_log (is_active, outlet_ids, changed_by_id, changed_by) VALUES (?, ?, ?, ?)",
+        [enabled, outletJson, byId != null ? String(byId) : null, by]
       );
     }
     res.json({
       success: true,
-      message: enabled ? "Bayar backdate diaktifkan" : "Bayar backdate dinonaktifkan",
-      data: { allow_backdate_payment: enabled },
+      message: !enabled ? "Bayar backdate dinonaktifkan"
+        : outletIds ? `Bayar backdate aktif untuk ${outletIds.length} outlet` : "Bayar backdate diaktifkan untuk semua outlet",
+      data: { allow_backdate_payment: enabled, outlet_ids: outletIds },
     });
   } catch (err) {
     console.error("updatePaymentSettings error:", err);
