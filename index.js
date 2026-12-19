@@ -60,6 +60,7 @@ import stockOpnameIKMRoutes from "./routes/IKM/stockOpnameIKMRoutes.js";
 import linenTransactionRoutes from "./routes/IKM/LinenTransaction/linenTransactionRoutes.js";
 import linenTransactionKomersilRoutes from "./routes/IKM/LinenTransaction/linenTransactionKomersilRoutes.js";
 import bastLinenSewaRoutes from "./routes/IKM/LinenTransaction/bastLinenSewaRoutes.js";
+import purchaseRequestIKMRoutes from "./routes/IKM/purchaseRequestIKMRoutes.js";
 import operationalRoutes from "./routes/operationalRoutes.js";
 import internalRoutes from "./routes/internalRoutes.js";
 import complaintRoutes from "./routes/complaintRoutes.js";
@@ -443,6 +444,7 @@ app.use("/complaints", complaintRoutes);
 // route dinamis "/pengajuan/:id" di pengajuanRoutes
 app.use("/pengajuan/master-classification", masterClassificationRoutes);
 app.use("/pengajuan", pengajuanRoutes);
+app.use("/pengajuan-ikm", purchaseRequestIKMRoutes);
 app.use("/doc-alora", docAloraRoutes);
 app.use("/csat-nps", csatNpsRoutes);
 app.use("/b2b", b2bKoperasiRoutes);
