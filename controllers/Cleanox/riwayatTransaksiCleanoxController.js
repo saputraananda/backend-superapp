@@ -1,4 +1,5 @@
 import fs from "fs";
+import { phoneSearchTerms } from "./utils/normalizePhoneNumber.js";
 import path from "path";
 import { safeCleanoxQuery } from "../../db/pool.js";
 import { CLEANOX_PAYMENT_PROOF_DIR } from "../../middleware/upload.js";
@@ -194,9 +195,11 @@ async function listPosRiwayat({
         t.transaction_no LIKE ?
         OR t.customer_name LIKE ?
         OR COALESCE(t.customer_phone, '') LIKE ?
+        OR COALESCE(t.customer_phone, '') LIKE ?
       )`;
 		const like = `%${search}%`;
-		params.push(like, like, like);
+		const [phoneTerm, altPhoneTerm] = phoneSearchTerms(search);
+		params.push(like, like, `%${phoneTerm}%`, `%${altPhoneTerm}%`);
 	}
 
 	sql += orderBySql;
@@ -298,9 +301,11 @@ async function listUnifiedRiwayat({
         v.transaction_no LIKE ?
         OR v.customer_name LIKE ?
         OR COALESCE(v.customer_phone, '') LIKE ?
+        OR COALESCE(v.customer_phone, '') LIKE ?
       )`;
 		const like = `%${search}%`;
-		params.push(like, like, like);
+		const [phoneTerm, altPhoneTerm] = phoneSearchTerms(search);
+		params.push(like, like, `%${phoneTerm}%`, `%${altPhoneTerm}%`);
 	}
 
 	sql += orderBySql;

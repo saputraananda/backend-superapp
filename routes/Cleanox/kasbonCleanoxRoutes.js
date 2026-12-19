@@ -13,6 +13,7 @@ import {
 	deletePayment,
 	serveProof,
 	getKasbonLimit,
+	getKasbonBalances,
 	markInstallmentPaid,
 } from "../../controllers/Cleanox/kasbonCleanoxController.js";
 import { uploadCleanoxKasbon } from "../../middleware/upload.js";
@@ -23,6 +24,7 @@ router.get("/employee-options", requireAuth, getEmployeeOptions);
 router.get("/employee-summary", requireAuth, getEmployeeSummary);
 router.get("/", requireAuth, getKasbons);
 router.get("/proofs/:filename", requireAuth, serveProof);
+router.get("/balances", requireAuth, getKasbonBalances);
 router.get("/:id", requireAuth, getKasbonDetail);
 router.get("/:id/limit", requireAuth, getKasbonLimit);
 router.post("/", requireAuth, uploadCleanoxKasbon.single("proof_file"), createKasbon);

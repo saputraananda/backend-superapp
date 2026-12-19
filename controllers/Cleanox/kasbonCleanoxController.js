@@ -11,9 +11,12 @@ import {
 	buildKasbonSummary,
 	checkKasbonLimit,
 	insertSchedule,
+	listKasbonBalances,
 	resolveTenor,
 	splitInstallments,
 } from "./utils/kasbonLimitCleanox.js";
+import { findCleanoxModuleUser } from "./utils/cleanoxModuleAccess.js";
+import { currentCutoff } from "../MyWaschen/HRIS/kasbonLimit.js";
 
 const CLEANOX_COMPANY_ID = 3;
 const ALLOWED_TYPES = new Set(["kasbon", "pinjaman"]);
@@ -988,6 +991,21 @@ export const deletePayment = async (req, res) => {
 	} catch (err) {
 		console.error("[deletePayment Cleanox Kasbon]:", err);
 		res.status(500).json({ message: err.message });
+	}
+};
+
+// ── GET /balances ──────────────────────────────────────────────────────────
+// Limit membuka separuh gaji, jadi dibatasi role modul Cleanox.
+export const getKasbonBalances = async (req, res) => {
+	try {
+		const user = await findCleanoxModuleUser(req.session.userId);
+		if (!user) return res.status(403).json({ message: "Anda tidak berhak melihat saldo karyawan Cleanox" });
+
+		const cutoff = currentCutoff();
+		res.json({ balances: await listKasbonBalances(), cutoffStart: cutoff.start, cutoffEnd: cutoff.end });
+	} catch (err) {
+		console.error("[getKasbonBalances Cleanox]:", err);
+		res.status(500).json({ message: "Gagal memuat saldo karyawan" });
 	}
 };
 

@@ -1,4 +1,5 @@
 import { safeCleanoxQuery } from "../../db/pool.js";
+import { normalizePhoneNumber } from "./utils/normalizePhoneNumber.js";
 
 let tableEnsured = false;
 async function ensurePiutangReminderTable() {
@@ -238,7 +239,7 @@ export async function recordPiutangReminder(req, res) {
 			`INSERT INTO tr_piutang_reminders
         (no_nota, customer_phone, customer_name, amount, channel, reminded_at, reminded_by, notes)
        VALUES (?, ?, ?, ?, ?, NOW(), ?, ?)`,
-			[no_nota, customer_phone, customer_name, Number(amount) || 0, channel, reminded_by, notes],
+			[no_nota, normalizePhoneNumber(customer_phone) || "", customer_name, Number(amount) || 0, channel, reminded_by, notes],
 		);
 
 		return res.json({

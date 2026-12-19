@@ -1,4 +1,5 @@
 import { safeCleanoxQuery } from "../../db/pool.js";
+import { normalizePhoneNumber, phoneSearchTerms } from "./utils/normalizePhoneNumber.js";
 
 export const AGING_CONFIG = {
   "FAST CLEAN KASUR": { label: "Fast Clean Kasur", days: 90, isCrossSelling: false },
@@ -462,9 +463,10 @@ export async function listCustomerAging(req, res) {
     // Filter search
     const query = String(search || "").trim().toLowerCase();
     if (query) {
+      const phoneTerms = phoneSearchTerms(query);
       filtered = filtered.filter((i) =>
         i.customer_name.toLowerCase().includes(query) ||
-        i.customer_phone.includes(query) ||
+        phoneTerms.some((term) => i.customer_phone.includes(term)) ||
         i.normalized_phone.includes(query) ||
         i.service_name.toLowerCase().includes(query) ||
         i.reference_no.toLowerCase().includes(query) ||
@@ -549,7 +551,7 @@ export async function recordCustomerReminder(req, res) {
       `INSERT INTO tr_customer_aging_reminders 
         (customer_phone, customer_name, reference_no, category_key, service_name, channel, reminded_at, reminded_by, notes)
        VALUES (?, ?, ?, ?, ?, ?, NOW(), ?, ?)`,
-      [normPhone || customer_phone, customer_name, reference_no, category_key, service_name, channel, reminded_by, notes]
+      [normalizePhoneNumber(customer_phone) || "", customer_name, reference_no, category_key, service_name, channel, reminded_by, notes]
     );
 
     return res.json({
@@ -581,8 +583,8 @@ export async function cancelCustomerReminder(req, res) {
     await safeCleanoxQuery(
       `DELETE FROM tr_customer_aging_reminders 
        WHERE category_key = ? 
-         AND (customer_phone = ? OR customer_phone = ? OR (reference_no IS NOT NULL AND reference_no = ?))`,
-      [category_key, normPhone, customer_phone, reference_no]
+         AND (customer_phone = ? OR customer_phone = ? OR customer_phone = ? OR (reference_no IS NOT NULL AND reference_no = ?))`,
+      [category_key, normPhone, customer_phone, normalizePhoneNumber(customer_phone), reference_no]
     );
 
     return res.json({ success: true, message: "Status reminder berhasil direset" });
