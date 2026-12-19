@@ -174,7 +174,7 @@ const idList = (raw) => [...new Set(parseList(raw).map(Number).filter((n) => Num
 
 const fetchMe = async (employeeId) => {
     const rows = await q(
-        `SELECT e.employee_id, e.full_name, e.company_id, e.job_level_id, e.position_id, e.bank_id, e.bank_account_number,
+        `SELECT e.employee_id, e.full_name, e.company_id, e.job_level_id, e.position_id, e.department_id, e.bank_id, e.bank_account_number,
                 d.department_name, p.position_name, b.bank_name
            FROM ${W()}.mst_employee e
            LEFT JOIN ${W()}.mst_department d ON d.department_id = e.department_id
@@ -201,11 +201,16 @@ const fetchMe = async (employeeId) => {
     };
     // Tim Finance / Admin Finance boleh mengubah detail pengajuan (seperti Pengajuan Alora)
     me.roles.editor = me.roles.finance || ikmAdminFinance;
-    me.roles.viewAll = me.roles.ga || me.roles.finance || ikmAdminFinance || me.roles.direktur || company === ALORA_COMPANY_ID;
+    me.roles.viewAll = me.roles.ga || me.roles.finance || ikmAdminFinance || me.roles.direktur;
+    // Management Alora (selain GA/Finance/Direktur) → hanya pengajuan dari departemennya (sama dengan Pengajuan Alora)
+    me.roles.deptScope = company === ALORA_COMPANY_ID && !me.roles.viewAll && !!me.department_id;
     // Pengaju berjabatan Supervisor tidak perlu approval SPV → langsung GA / Finance
     me.roles.isSpvLevel = Number(me.job_level_id) === SPV_LEVEL_ID;
     return me;
 };
+
+/** Pengajuan dari departemen user (khusus management Alora non GA/Finance/Direktur). */
+const inMyDept = (me, deptId) => !!me.roles.deptScope && Number(deptId) === Number(me.department_id);
 
 const requireMe = async (req, res) => {
     await ensureSchema();
@@ -290,6 +295,7 @@ const syncHospitals = async (prId, hospitalIds) => {
 // ── Baris daftar: gabungan pengajuan IKM + pengajuan Alora berkategori IKM ──
 const IKM_LIST_SQL = () => `
     SELECT 'ikm' AS source, pr.pr_id, pr.pr_code, pr.type, pr.status, pr.employee_id, pr.employee_name, pr.department_name,
+           we.department_id,
            COALESCE(pr.position_id, we.position_id) AS position_id,
            COALESCE(pp.position_name, pr.position_name, wp.position_name) AS position_name, pr.ga_qty, pr.merk, pr.ga_merk,
            pr.jatuh_tempo, pr.termin_value, pr.termin_unit, pr.admin_fee, pr.vendor, pr.link_title,
@@ -309,6 +315,7 @@ const IKM_LIST_SQL = () => `
 
 const ALORA_LIST_SQL = () => `
     SELECT 'alora' AS source, a.pr_id, a.pr_code, a.type, a.status, a.employee_id, e.full_name AS employee_name, d.department_name,
+           a.department_id,
            e.position_id, wp.position_name, a.ga_qty, a.merk, a.ga_merk,
            a.jatuh_tempo, a.termin_value, a.termin_unit, a.admin_fee, a.vendor, NULL AS hospital_ids,
            a.classification_id AS legacy_classification_id,
@@ -393,7 +400,7 @@ const fetchRows = async (me, req) => {
     const mine = (r) => Number(r.employee_id) === Number(me.employee_id);
     if (tab === "me") rows = rows.filter(mine);
     else if (tab === "approval") rows = rows.filter((r) => r.can_act && !(r.step === "invoice" && !mine(r) && !me.roles.ga));
-    else if (!me.roles.viewAll) rows = rows.filter((r) => mine(r) || Number(r.spv_employee_id) === Number(me.employee_id));
+    else if (!me.roles.viewAll) rows = rows.filter((r) => mine(r) || Number(r.spv_employee_id) === Number(me.employee_id) || inMyDept(me, r.department_id));
 
     if (type) rows = rows.filter((r) => r.type === type);
     if (status) { const set = String(status).split(",").map(Number); rows = rows.filter((r) => set.includes(Number(r.status))); }
@@ -462,7 +469,9 @@ const prAmount = (r) => {
 /** Baris dalam scope (posisi/rumah sakit/tanggal) — tanpa filter status/tipe/cari/klasifikasi. */
 const scopeRows = async (me, query) => {
     let rows = (await q(IKM_LIST_SQL())).concat(await q(await aloraListSql()));
-    if (!me.roles.viewAll) {
+    if (me.roles.deptScope) {
+        rows = rows.filter((r) => inMyDept(me, r.department_id));
+    } else if (!me.roles.viewAll) {
         rows = me.position_id
             ? rows.filter((r) => Number(r.position_id) === Number(me.position_id))
             : rows.filter((r) => Number(r.employee_id) === Number(me.employee_id));
@@ -709,6 +718,10 @@ export const getDetail = async (req, res) => {
         if (source === "alora") {
             const rows = await q(`${await aloraListSql()} AND a.pr_id = ?`, [id]);
             if (!rows.length) return res.status(404).json({ message: "Data tidak ditemukan" });
+            const own = Number(rows[0].employee_id) === Number(me.employee_id);
+            if (!me.roles.viewAll && !own && !inMyDept(me, rows[0].department_id)) {
+                return res.status(403).json({ message: "Anda tidak berhak melihat pengajuan ini" });
+            }
             const extra = (await q(`SELECT a.deskripsi, a.merk, a.alasan_pembelian, a.vendor, a.link_url, a.ga_note, a.finance_note, a.spv_note
                                       FROM ${W()}.tr_purchase_request a WHERE a.pr_id = ?`, [id]))[0] || {};
             const attachments = await q(`SELECT attachment_id, 'lampiran' kind, file_path, original_name, mime_type, uploaded_at FROM ${W()}.tr_purchase_request_attachment WHERE pr_id = ?`, [id]);
@@ -733,7 +746,10 @@ export const getDetail = async (req, res) => {
         const paid = payments.reduce((t, p) => t + Number(p.nominal_bayar), 0);
         const step = nextStep(pr, paid);
         const mine = Number(pr.employee_id) === Number(me.employee_id);
-        if (!me.roles.viewAll && !mine && Number(pr.spv_employee_id) !== Number(me.employee_id)) {
+        const prDept = me.roles.deptScope
+            ? (await q(`SELECT department_id FROM ${W()}.mst_employee WHERE employee_id = ?`, [pr.employee_id]))[0]?.department_id
+            : null;
+        if (!me.roles.viewAll && !mine && Number(pr.spv_employee_id) !== Number(me.employee_id) && !inMyDept(me, prDept)) {
             return res.status(403).json({ message: "Anda tidak berhak melihat pengajuan ini" });
         }
         res.json({
