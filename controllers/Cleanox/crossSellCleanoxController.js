@@ -1,5 +1,6 @@
 import { safeCleanoxQuery } from "../../db/pool.js";
 import { currentCutoffPeriod, cutoffRange } from "../MyWaschen/utils/cutoffHelpers.js";
+import { normalizePhoneNumber, phoneSearchTerms } from "./utils/normalizePhoneNumber.js";
 
 // Mapping label ruko/outlet ke outlet_code standar POS
 export const OUTLET_MAPPING = {
@@ -15,6 +16,21 @@ export const normalizeOutletCode = (outletName) => {
   if (!outletName) return null;
   return OUTLET_MAPPING[outletName] || String(outletName).toLowerCase().replace(/\s+/g, "_");
 };
+
+// Data lama masih ada yang berawalan 62, jadi nomor 0... dicocokkan dengan dua bentuk.
+async function findPosCustomerByPhone(phone) {
+  const digits = String(phone || "").replace(/[\s\-+]/g, "");
+  if (!digits) return [];
+  const withCountryCode = digits.startsWith("0") ? `62${digits.slice(1)}` : digits;
+
+  const [rows] = await safeCleanoxQuery(
+    `SELECT id, name, phone, referral_source_id FROM mst_customers
+     WHERE REPLACE(REPLACE(REPLACE(phone, '-', ''), ' ', ''), '+', '') IN (?, ?)
+     LIMIT 1`,
+    [digits, withCountryCode]
+  );
+  return rows;
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // MASTER STAFF WASCHEN
@@ -216,8 +232,9 @@ export const getRecommendations = async (req, res) => {
 
     if (search && String(search).trim()) {
       const q = `%${String(search).trim()}%`;
-      sql += " AND (r.customer_name LIKE ? OR r.customer_phone LIKE ? OR r.notes LIKE ?)";
-      params.push(q, q, q);
+      sql += " AND (r.customer_name LIKE ? OR r.customer_phone LIKE ? OR r.customer_phone LIKE ? OR r.notes LIKE ?)";
+      const [phoneTerm, altPhoneTerm] = phoneSearchTerms(String(search).trim());
+      params.push(q, `%${phoneTerm}%`, `%${altPhoneTerm}%`, q);
     }
 
     sql += " ORDER BY r.chat_date DESC, r.id DESC";
@@ -291,16 +308,10 @@ export const createRecommendation = async (req, res) => {
     const outletCode = normalizeOutletCode(outlet);
 
     // Bersihkan nomor WA
-    let cleanPhone = String(customer_phone).trim();
-    if (cleanPhone.startsWith("+")) cleanPhone = cleanPhone.slice(1).trim();
+    const cleanPhone = normalizePhoneNumber(customer_phone);
 
     // Cek apakah customer sudah ada di Cleanox POS mst_customers
-    const [existingPosCustomer] = await safeCleanoxQuery(
-      `SELECT id, name, phone FROM mst_customers 
-       WHERE REPLACE(REPLACE(phone, '-', ''), ' ', '') = REPLACE(REPLACE(?, '-', ''), ' ', '')
-       LIMIT 1`,
-      [cleanPhone]
-    );
+    const existingPosCustomer = await findPosCustomerByPhone(cleanPhone);
 
     const posCustomerId = existingPosCustomer.length > 0 ? existingPosCustomer[0].id : null;
     const isInPos = posCustomerId ? 1 : 0;
@@ -383,7 +394,7 @@ export const updateRecommendation = async (req, res) => {
         staff.name || null,
         staff.position || null,
         String(customer_name).trim(),
-        String(customer_phone).trim(),
+        normalizePhoneNumber(customer_phone),
         JSON.stringify(servicesArray),
         notes ? String(notes).trim() : null,
         follow_up_status || null,
@@ -447,15 +458,10 @@ export const exportCustomerToPos = async (req, res) => {
     }
 
     const rec = rows[0];
-    const cleanPhone = String(rec.customer_phone).trim();
+    const cleanPhone = normalizePhoneNumber(rec.customer_phone);
 
     // 1. Cek apakah customer sudah ada di mst_customers
-    const [existing] = await safeCleanoxQuery(
-      `SELECT id, name, phone, referral_source_id FROM mst_customers 
-       WHERE REPLACE(REPLACE(phone, '-', ''), ' ', '') = REPLACE(REPLACE(?, '-', ''), ' ', '')
-       LIMIT 1`,
-      [cleanPhone]
-    );
+    const existing = await findPosCustomerByPhone(cleanPhone);
 
     let customerId = null;
     let isAlreadyExisted = false;

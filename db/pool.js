@@ -154,14 +154,31 @@ const BACKUP_CLEANOX_DB_CONFIG = {
   idleTimeout: 60_000,
 };
 
-let mainPool = mysql.createPool(MAIN_DB_CONFIG);
-let smartlinkPool = mysql.createPool(SMARTLINK_DB_CONFIG);
-let cleanoxPool = mysql.createPool(CLEANOX_DB_CONFIG);
-let ikmPool = mysql.createPool(IKM_DB_CONFIG);
-let backupCleanoxPool = mysql.createPool(BACKUP_CLEANOX_DB_CONFIG);
-let myWaschenPool = mysql.createPool(MY_WASCHEN_DB_CONFIG);
-let aloraMobilePool = mysql.createPool(ALORA_MOBILE_DB_CONFIG);
-let academyPool = mysql.createPool(ACADEMY_DB_CONFIG);
+// ═══════════════════════════════════════════════════════════════════════════
+// Pembuat pool. Pool database cleanox (cleanox_pos) memakai sesi WIB supaya NOW()
+// yang ditulis ke kolom DATETIME berisi jam WIB, bukan jam server (UTC+8).
+// Dipakai juga saat pool dibuat ulang di runSafeQuery.
+// ═══════════════════════════════════════════════════════════════════════════
+const WIB_UTC_OFFSET = "+07:00";
+
+function createPoolForConfig(config) {
+  const pool = mysql.createPool(config);
+  if (config === CLEANOX_DB_CONFIG) {
+    pool.on("connection", (connection) => {
+      connection.query(`SET time_zone = '${WIB_UTC_OFFSET}'`);
+    });
+  }
+  return pool;
+}
+
+let mainPool = createPoolForConfig(MAIN_DB_CONFIG);
+let smartlinkPool = createPoolForConfig(SMARTLINK_DB_CONFIG);
+let cleanoxPool = createPoolForConfig(CLEANOX_DB_CONFIG);
+let ikmPool = createPoolForConfig(IKM_DB_CONFIG);
+let backupCleanoxPool = createPoolForConfig(BACKUP_CLEANOX_DB_CONFIG);
+let myWaschenPool = createPoolForConfig(MY_WASCHEN_DB_CONFIG);
+let aloraMobilePool = createPoolForConfig(ALORA_MOBILE_DB_CONFIG);
+let academyPool = createPoolForConfig(ACADEMY_DB_CONFIG);
 
 const RECONNECT_CODES = [
   "ETIMEDOUT",
@@ -191,7 +208,7 @@ async function runSafeQuery(getPoolFn, config, sql, params) {
       await oldPool.end().catch(() => {});
       
       // Recreate pool
-      const newPool = mysql.createPool(config);
+      const newPool = createPoolForConfig(config);
       
       // Update reference
       if (config === MAIN_DB_CONFIG) {
