@@ -224,9 +224,19 @@ async function listUnifiedRiwayat({
 	splitPayment = false,
 }) {
 	const omzetExpr = buildOmzetDateExpr("v");
+	const perPaymentMode = splitPayment && paymentStatus === "terbayar" && dateBy === "omzet";
 	let dateFilterSql;
 	let orderBySql;
-	if (dateBy === "settled") {
+	if (perPaymentMode) {
+		const activePaymentsSql = `SELECT 1 FROM tr_transaction_payments p
+	          WHERE p.transaction_id = v.pos_transaction_id AND p.voided_at IS NULL`;
+		dateFilterSql = `(v.source_system = 'smartlink' AND (${omzetExpr}) >= ? AND (${omzetExpr}) <= ?)
+	        OR (v.source_system = 'pos' AND (
+	          EXISTS (${activePaymentsSql} AND p.paid_date >= ? AND p.paid_date <= ?)
+	          OR (NOT EXISTS (${activePaymentsSql}) AND (${omzetExpr}) >= ? AND (${omzetExpr}) <= ?)
+	        ))`;
+		orderBySql = ` ORDER BY (${omzetExpr}) ASC, v.transaction_no ASC`;
+	} else if (dateBy === "settled") {
 		dateFilterSql = `v.payment_settled_date IS NOT NULL
         AND v.payment_settled_date >= ?
         AND v.payment_settled_date <= ?`;
@@ -271,7 +281,9 @@ async function listUnifiedRiwayat({
       LEFT JOIN tr_transactions tx
         ON v.source_system = 'pos' AND tx.id = v.pos_transaction_id
       WHERE ${dateFilterSql}`;
-	const params = [startDate, endDate];
+	const params = perPaymentMode
+		? [startDate, endDate, startDate, endDate, startDate, endDate]
+		: [startDate, endDate];
 
 	if (status) {
 		sql += ` AND v.status = ?`;
@@ -328,6 +340,9 @@ async function listUnifiedRiwayat({
 			splitPayment,
 			terbayarMode: paymentStatus === "terbayar",
 			paymentGroupsByTx,
+			perPaymentMode,
+			startDate,
+			endDate,
 		}),
 	);
 }
@@ -376,7 +391,9 @@ async function loadPaymentGroupsByTransactionIds(ids) {
 	const placeholders = uniqueIds.map(() => "?").join(",");
 	const [rows] = await safeCleanoxQuery(
 		`
-			SELECT p.transaction_id, p.amount, pm.\`group\` AS method_group, pm.label AS method_label
+			SELECT p.transaction_id, p.amount, p.payment_kind,
+			       DATE_FORMAT(p.paid_date, '%Y-%m-%d') AS paid_date,
+			       pm.\`group\` AS method_group, pm.label AS method_label
 			FROM tr_transaction_payments p
 			INNER JOIN mst_payment_method pm ON pm.id = p.payment_method_id
 			WHERE p.transaction_id IN (${placeholders}) AND p.voided_at IS NULL
@@ -392,9 +409,31 @@ async function loadPaymentGroupsByTransactionIds(ids) {
 			group: row.method_group,
 			label: row.method_label || null,
 			amount: Number(row.amount),
+			payment_kind: row.payment_kind,
+			paid_date: row.paid_date,
 		});
 	}
 	return groupsByTx;
+}
+
+/**
+ * Mode per pembayaran (Pendapatan): satu baris per pembayaran aktif yang `paid_date`-nya di dalam periode.
+ * Nominal dipotong kumulatif sampai `cap` (tagihan nota). Mengembalikan null bila nota tidak punya pembayaran
+ * sama sekali, supaya pemanggil memakai satu baris per nota seperti biasa.
+ */
+export function buildPaymentRowSlices(payments, cap, startDate, endDate) {
+	if (!payments || payments.length === 0) return null;
+	let capLeft = cap;
+	const slices = [];
+	for (const payment of payments) {
+		const take = Math.min(payment.amount, capLeft);
+		if (take <= 0) continue;
+		capLeft -= take;
+		if (payment.paid_date >= startDate && payment.paid_date <= endDate) {
+			slices.push({ ...payment, amount: roundMoney(take) });
+		}
+	}
+	return slices;
 }
 
 /**
@@ -422,10 +461,18 @@ function splitAmountByPaymentGroup(payments, cap) {
  * terbayarMode (payment_status=terbayar, dipakai Pendapatan): `final_amount` = nominal yang sudah terbayar
  * (maksimum sebesar tagihan); `tagihan_amount` selalu berisi tagihan penuh.
  */
-function buildListResponse(
+export function buildListResponse(
 	rows,
 	proofsByTx,
-	{ defaultSource, splitPayment = false, terbayarMode = false, paymentGroupsByTx = new Map() },
+	{
+		defaultSource,
+		splitPayment = false,
+		terbayarMode = false,
+		paymentGroupsByTx = new Map(),
+		perPaymentMode = false,
+		startDate = null,
+		endDate = null,
+	},
 ) {
 	let totalAmount = 0;
 	let lunasCount = 0;
@@ -452,7 +499,6 @@ function buildListResponse(
 		const txId = Number(row.pos_transaction_id || row.id) || null;
 		const isHistory = Boolean(Number(row.is_history_entry || 0));
 
-		totalAmount += amount;
 		if (payStatus === "lunas") lunasCount += 1;
 		else belumLunasCount += 1;
 
@@ -490,8 +536,35 @@ function buildListResponse(
 			payment_proofs: proofs,
 			split_index: null,
 			split_total: null,
+			payment_kind: null,
 		};
 
+		const paymentSlices =
+			perPaymentMode && isPos
+				? buildPaymentRowSlices(paymentGroupsByTx.get(txId), tagihanAmount, startDate, endDate)
+				: null;
+
+		if (paymentSlices) {
+			paymentSlices.forEach((slice, index) => {
+				data.push({
+					...base,
+					final_amount: slice.amount,
+					omzet_date: slice.paid_date,
+					kategori: slice.kategori,
+					payment_method_group: slice.group,
+					payment_method_label: slice.label,
+					payment_kind: slice.payment_kind,
+					payment_proofs: index === 0 ? proofs : [],
+					split_index: index + 1,
+					split_total: paymentSlices.length,
+				});
+				totalAmount += slice.amount;
+				addCategoryAmount(slice.kategori, slice.amount);
+			});
+			continue;
+		}
+
+		totalAmount += amount;
 		const splits =
 			splitPayment && isPos
 				? splitAmountByPaymentGroup(paymentGroupsByTx.get(txId), amount)
@@ -515,6 +588,11 @@ function buildListResponse(
 			data.push(base);
 			addCategoryAmount(kategori, amount);
 		}
+	}
+
+	if (perPaymentMode) {
+		// Baris per pembayaran terbit mengikuti urutan nota, jadi diurutkan ulang menurut tanggalnya (sort stabil).
+		data.sort((rowA, rowB) => String(rowA.omzet_date || "").localeCompare(String(rowB.omzet_date || "")));
 	}
 
 	return {
