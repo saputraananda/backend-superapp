@@ -363,7 +363,7 @@ const decorate = (r, me) => {
 export const getMeta = async (req, res) => {
     try {
         const me = await requireMe(req, res); if (!me) return;
-        const [satuan, vendors, hospitals, classifications, banks, spvs, positions] = await Promise.all([
+        const [satuan, vendors, hospitals, classifications, banks, spvs, positions, allPositions] = await Promise.all([
             q(`SELECT id, name, code FROM mst_unit WHERE is_active = 1 ORDER BY name`),
             q(`SELECT id, nama_vendor FROM mst_vendor_ikm WHERE status IS NULL OR LOWER(status) IN ('aktif','active','1') ORDER BY nama_vendor`).catch(() => []),
             q(`SELECT id, hospital_name FROM mst_hospital ORDER BY hospital_name`),
@@ -372,7 +372,8 @@ export const getMeta = async (req, res) => {
             q(`SELECT e.employee_id, e.full_name, p.position_name
                  FROM ${W()}.mst_employee e LEFT JOIN ${W()}.mst_position p ON p.position_id = e.position_id
                 WHERE e.company_id = ? AND e.job_level_id = ? AND e.is_deleted = 0 ORDER BY e.full_name`, [IKM_COMPANY_ID, SPV_LEVEL_ID]),
-            q(IKM_POSITIONS_SQL()),
+            q(...POSITIONS_SQL([positionCode(me.company_id)])),
+            q(...POSITIONS_SQL(["IKM", "WAI"])),
         ]);
         res.json({
             me: {
@@ -380,7 +381,7 @@ export const getMeta = async (req, res) => {
                 department_name: me.department_name, bank_id: me.bank_id, bank_name: me.bank_name,
                 bank_account_number: me.bank_account_number, roles: me.roles,
             },
-            satuan, vendors, hospitals, classifications, banks, spvs, positions,
+            satuan, vendors, hospitals, classifications, banks, spvs, positions, all_positions: allPositions,
         });
     } catch (err) {
         console.error("[pengajuan-ikm meta]", err);
@@ -557,7 +558,7 @@ const classificationData = async (me, query) => {
 export const getPositions = async (req, res) => {
     try {
         const me = await requireMe(req, res); if (!me) return;
-        res.json({ data: await q(IKM_POSITIONS_SQL()) });
+        res.json({ data: await q(...POSITIONS_SQL(["IKM", "WAI"])) });
     } catch (err) {
         console.error("[pengajuan-ikm positions]", err);
         res.status(500).json({ message: err.message });
@@ -815,12 +816,15 @@ const readForm = (body, me) => {
     return { f, errors };
 };
 
-const IKM_POSITIONS_SQL = () => `SELECT position_id, position_name FROM ${W()}.mst_position
-                                   WHERE company_code = 'IKM' AND is_active = 1 ORDER BY position_name`;
-const validPosition = async (positionId) => {
+// Jabatan mengikuti perusahaan pengaju: karyawan IKM → posisi IKM, management Alora → posisi WAI
+const positionCode = (companyId) => (Number(companyId) === ALORA_COMPANY_ID ? "WAI" : "IKM");
+const POSITIONS_SQL = (codes = ["IKM"]) => [
+    `SELECT position_id, position_name, company_code FROM ${W()}.mst_position
+      WHERE company_code IN (?) AND is_active = 1 ORDER BY company_code = 'IKM' DESC, position_name`, [codes]];
+const validPosition = async (positionId, companyId = IKM_COMPANY_ID) => {
     if (!positionId) return null;
     const r = await q(`SELECT position_id, position_name FROM ${W()}.mst_position
-                        WHERE position_id = ? AND company_code = 'IKM' AND is_active = 1`, [positionId]);
+                        WHERE position_id = ? AND company_code = ? AND is_active = 1`, [positionId, positionCode(companyId)]);
     return r[0] || null;
 };
 
@@ -839,8 +843,8 @@ export const createPR = async (req, res) => {
         if (errors.length) return res.status(400).json({ message: errors.join(", ") });
         const spv = f.requires_spv ? await validSpv(f.spv_employee_id) : null;
         if (f.requires_spv && !spv) return res.status(400).json({ message: "SPV tidak valid (harus Supervisor IKM)" });
-        const pos = await validPosition(f.position_id);
-        if (!pos) return res.status(400).json({ message: "Jabatan tidak valid (harus posisi IKM)" });
+        const pos = await validPosition(f.position_id, me.company_id);
+        if (!pos) return res.status(400).json({ message: "Jabatan tidak valid" });
 
         let prId = null; let code = null;
         for (let attempt = 0; attempt < 3 && !prId; attempt++) {
@@ -885,8 +889,8 @@ export const updatePR = async (req, res) => {
         if (errors.length) return res.status(400).json({ message: errors.join(", ") });
         const spv = f.requires_spv ? await validSpv(f.spv_employee_id) : null;
         if (f.requires_spv && !spv) return res.status(400).json({ message: "SPV tidak valid (harus Supervisor IKM)" });
-        const pos = await validPosition(f.position_id);
-        if (!pos) return res.status(400).json({ message: "Jabatan tidak valid (harus posisi IKM)" });
+        const pos = await validPosition(f.position_id, me.company_id);
+        if (!pos) return res.status(400).json({ message: "Jabatan tidak valid" });
 
         await q(`UPDATE tr_purchase_request SET requires_spv=?, position_id=?, position_name=?, spv_employee_id=?, spv_name=?, requires_ga=?,
                     tanggal_pengajuan=COALESCE(?, tanggal_pengajuan), nama_barang=?, deskripsi=?, merk=?, qty=?, satuan_id=?, estimasi_harga=?,
@@ -1000,8 +1004,8 @@ export const editData = async (req, res) => {
                                WHERE employee_id = ? AND is_deleted = 0 AND company_id IN (?, ?)`,
             [Number(req.body.employee_id), IKM_COMPANY_ID, ALORA_COMPANY_ID]))[0];
         if (!emp) return res.status(400).json({ message: "Pengaju tidak valid" });
-        const pos = await validPosition(Number(req.body.position_id));
-        if (!pos) return res.status(400).json({ message: "Jabatan tidak valid (harus posisi IKM)" });
+        const pos = await validPosition(Number(req.body.position_id), emp.company_id);
+        if (!pos) return res.status(400).json({ message: "Jabatan tidak valid untuk perusahaan pengaju" });
         const newHosp = idList(req.body.hospital_ids);
 
         const oldHosp = await q(`SELECT h.id, h.hospital_name FROM tr_purchase_request_hospital ph JOIN mst_hospital h ON h.id = ph.hospital_id WHERE ph.pr_id = ? ORDER BY h.hospital_name`, [pr.pr_id]);
