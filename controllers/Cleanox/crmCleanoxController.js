@@ -68,7 +68,7 @@ function parsePayload(parser) {
 	}
 }
 
-export function parseLeadPayload(body = {}) {
+export function parseLeadPayload(body = {}, existingForwardReason = null) {
 	return parsePayload(() => {
 		const entryAt = parseDateTime(body.entry_at, "Tanggal masuk");
 		if (!entryAt) throw new PayloadError("Tanggal masuk wajib diisi");
@@ -81,7 +81,12 @@ export function parseLeadPayload(body = {}) {
 		if (!status) throw new PayloadError("Status wajib diisi");
 
 		const placeType = pickOption(body.place_type, PLACE_TYPES, "Jenis tempat");
-		const forwardReason = pickOption(body.forward_reason, FORWARD_REASONS, "Alasan diteruskan");
+		// Nilai bawaan chatbot (di luar FORWARD_REASONS) yang tidak diubah tidak ditolak.
+		const submittedForwardReason = toNullableText(body.forward_reason);
+		const forwardReason =
+			submittedForwardReason !== null && submittedForwardReason === existingForwardReason
+				? submittedForwardReason
+				: pickOption(body.forward_reason, FORWARD_REASONS, "Alasan diteruskan");
 		const closingStatus = body.closing_status === "Closing" ? "Closing" : null;
 		const revenue = body.revenue === null || body.revenue === undefined || body.revenue === "" ? null : toNonNegativeNumber(body.revenue, "Omzet");
 		const cancelReason = toNullableText(body.cancel_reason, 2000, "Alasan batal");
@@ -208,8 +213,8 @@ export const listLeads = async (req, res) => {
 	}
 };
 
-async function validateLeadRequest(req, res) {
-	const { values, error } = parseLeadPayload(req.body);
+async function validateLeadRequest(req, res, existingForwardReason = null) {
+	const { values, error } = parseLeadPayload(req.body, existingForwardReason);
 	if (error) {
 		res.status(400).json({ message: error });
 		return null;
@@ -238,9 +243,9 @@ export const updateLead = async (req, res) => {
 	try {
 		if (!(await requireCrmUser(req, res))) return;
 		const id = Number(req.params.id);
-		const [existing] = await safeCleanoxQuery("SELECT id FROM tr_customer_leads WHERE id = ?", [id]);
+		const [existing] = await safeCleanoxQuery("SELECT id, forward_reason FROM tr_customer_leads WHERE id = ?", [id]);
 		if (!existing.length) return res.status(404).json({ message: "Lead tidak ditemukan" });
-		const values = await validateLeadRequest(req, res);
+		const values = await validateLeadRequest(req, res, existing[0].forward_reason);
 		if (!values) return;
 		await safeCleanoxQuery("UPDATE tr_customer_leads SET ? WHERE id = ?", [values, id]);
 		res.json({ ok: true });
