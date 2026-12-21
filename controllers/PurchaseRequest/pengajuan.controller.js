@@ -2084,6 +2084,9 @@ export const updatePR = async (req, res) => {
         // Finance: update requires_ga (1 = butuh GA, 0 = skip)
         const isFinanceUser = isFinance(me.position_name);
         let requiresGa = Number(row.requires_ga) === 0 ? 0 : 1;
+        // Diajukan ulang setelah ditolak (pengaju non-Finance): pilihan "skip GA" SPV sebelumnya di-reset,
+        // alur diulang dari awal (SPV memutuskan lagi saat approve)
+        if (Number(row.status) === 9 && !isFinanceUser && row.is_routine !== "tidak_rutin") requiresGa = 1;
         if (isFinanceUser && type === "pengajuan" && req.body.requires_ga != null && req.body.requires_ga !== "") {
             const rawReqGa = req.body.requires_ga;
             requiresGa = (rawReqGa === 0 || rawReqGa === "0") ? 0 : 1;
@@ -2506,8 +2509,10 @@ export const approvePR = async (req, res) => {
                 && (req.body.requires_ga === 0 || req.body.requires_ga === "0");
 
             // ── Finance skip GA: SPV Finance approve → langsung status 5 (antrian bayar) ──
-            // SPV dept = SPV Finance, jadi tidak perlu approve Finance kedua kali
-            if (Number(pr.requires_ga) === 0) {
+            // SPV dept = SPV Finance, jadi tidak perlu approve Finance kedua kali.
+            // HANYA bila yang approve memang SPV Finance — requires_ga = 0 juga bisa berasal dari
+            // pilihan "skip GA" SPV departemen lain (mis. HR); itu tetap wajib ACC SPV Finance.
+            if (Number(pr.requires_ga) === 0 && isFinance(me.position_name)) {
                 await safeQuery(
                     `UPDATE tr_purchase_request SET
                         status = 5,
@@ -2532,6 +2537,19 @@ export const approvePR = async (req, res) => {
                 await writeLog(id, "approved_bod", 2, dirName,
                     "Disetujui Direktur (otomatis — Finance skip GA)");
                 return res.json({ message: "Pengajuan disetujui — langsung masuk antrian pembayaran" });
+            }
+
+            // ── Sudah skip GA (requires_ga = 0) tapi SPV bukan Finance → status 4, tetap ACC SPV Finance ──
+            if (Number(pr.requires_ga) === 0 && pr.type === "pengajuan") {
+                await safeQuery(
+                    `UPDATE tr_purchase_request SET status = 4, approved_spv_by = ?, approved_spv_at = NOW(),
+                        spv_note = ?, updated_at = NOW()
+                     WHERE pr_id = ?`,
+                    [employeeId, spvNote, id]
+                );
+                await writeLog(id, "approved_spv", employeeId, me.full_name,
+                    spvNote ? `Disetujui SPV Departemen | Catatan: ${spvNote} — skip GA` : "Disetujui SPV Departemen — skip GA");
+                return res.json({ message: "Pengajuan disetujui — skip GA, lanjut ke approval SPV Finance" });
             }
 
             // ── SPV memilih skip GA: lewati review GA → status 4 (tinggal approve SPV Finance) ──
