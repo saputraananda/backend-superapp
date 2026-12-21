@@ -150,6 +150,10 @@ const ensureSchema = () => {
             const lt = await q(`SELECT COUNT(*) n FROM information_schema.COLUMNS
                                  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'tr_purchase_request' AND COLUMN_NAME = 'link_title'`);
             if (!Number(lt[0].n)) await q(`ALTER TABLE tr_purchase_request ADD COLUMN link_title VARCHAR(150) NULL AFTER vendor`);
+            // Cara terima reimburse: transfer (rekening) / tunai
+            const rm = await q(`SELECT COUNT(*) n FROM information_schema.COLUMNS
+                                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'tr_purchase_request' AND COLUMN_NAME = 'receive_method'`);
+            if (!Number(rm[0].n)) await q(`ALTER TABLE tr_purchase_request ADD COLUMN receive_method VARCHAR(10) NULL AFTER atas_nama`);
         })().catch((err) => { schemaReady = null; throw err; });
     }
     return schemaReady;
@@ -280,6 +284,13 @@ const removeFile = (rel) => {
         if (full.startsWith(base) && fs.existsSync(full)) fs.unlinkSync(full);
     } catch { /* abaikan */ }
 };
+
+/** Lampiran dari IKM-Mobile tersimpan di server IKM (/storage/pengajuan/...) — sama seperti Linen Report. */
+const ikmFileUrl = (p) => {
+    if (!p || !String(p).startsWith("/storage/")) return null;
+    return `${(process.env.IKM_PUBLIC_BASE_URL || "https://api.ikmalora.com").replace(/\/+$/, "")}${p}`;
+};
+const withFileUrl = (rows) => rows.map((a) => ({ ...a, file_url: ikmFileUrl(a.file_path) }));
 
 const loadPr = async (id) => (await q(`SELECT * FROM tr_purchase_request WHERE pr_id = ? AND is_deleted = 0`, [id]))[0] || null;
 const paidTotalOf = async (prId) => Number((await q(`SELECT COALESCE(SUM(nominal_bayar),0) t FROM tr_purchase_request_payment WHERE pr_id = ?`, [prId]))[0].t);
@@ -761,7 +772,7 @@ export const getDetail = async (req, res) => {
                 company_name: company[0]?.company_name || "PT Intersolusi Karya Mandiri", company_address: company[0]?.address || null,
                 status_label: STATUS_LABEL[pr.status], step, step_label: STEP_LABEL[step],
                 paid_total: paid, sisa_bayar: Math.max(0, Number(pr.nominal_bayar || 0) - paid),
-                attachments, payments, logs, classifications, hospitals,
+                attachments: withFileUrl(attachments), payments, logs, classifications, hospitals,
                 can_act: canAct(me, pr, step),
                 can_reject: ["spv", "ga", "finance", "payment"].includes(step) && canAct(me, pr, step) && !(step === "payment" && Number(pr.status) === 6),
                 can_edit: mine && [1, 9].includes(Number(pr.status)) && !pr.approved_spv_at && !pr.approved_ga_at,
@@ -797,6 +808,7 @@ const readForm = (body, me) => {
         bank_id: Number(body.bank_id) || null,
         nomor_rekening: clean(body.nomor_rekening),
         atas_nama: titleCase(clean(body.atas_nama)),
+        receive_method: type === "reimburse" ? (body.receive_method === "tunai" ? "tunai" : "transfer") : null,
         // Vendor dipilih GA saat approval (bukan oleh pengaju); pengaju cukup isi link / sumber
         vendor_id: null,
         vendor: null,
@@ -812,7 +824,8 @@ const readForm = (body, me) => {
     if (me?.roles?.ga) f.requires_ga = 0;
     if (f.requires_spv && !f.spv_employee_id) errors.push("Pilih SPV yang akan menyetujui");
     if (!f.position_id) errors.push("Jabatan wajib dipilih");
-    if (type === "reimburse" && (!f.bank_id || !f.nomor_rekening || !f.atas_nama)) errors.push("Rekening tujuan reimburse wajib diisi");
+    if (f.receive_method === "tunai") { f.bank_id = null; f.nomor_rekening = null; f.atas_nama = null; }
+    if (f.receive_method === "transfer" && (!f.bank_id || !f.nomor_rekening || !f.atas_nama)) errors.push("Rekening tujuan reimburse wajib diisi");
     return { f, errors };
 };
 
@@ -853,12 +866,12 @@ export const createPR = async (req, res) => {
                 const r = await q(`INSERT INTO tr_purchase_request
                     (pr_code, type, requires_spv, spv_employee_id, spv_name, requires_ga, employee_id, employee_name, position_id, position_name, department_name,
                      tanggal_pengajuan, nama_barang, deskripsi, merk, qty, satuan_id, estimasi_harga, alasan_pembelian,
-                     bank_id, nomor_rekening, atas_nama, vendor_id, vendor, link_title, link_url, status)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?, COALESCE(?, CURDATE()),?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`,
+                     bank_id, nomor_rekening, atas_nama, receive_method, vendor_id, vendor, link_title, link_url, status)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?, COALESCE(?, CURDATE()),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`,
                 [code, f.type, f.requires_spv, spv?.employee_id ?? null, spv?.full_name ?? null, f.requires_ga,
                     me.employee_id, me.full_name, pos.position_id, pos.position_name, me.department_name,
                     f.tanggal_pengajuan, f.nama_barang, f.deskripsi, f.merk, f.qty, f.satuan_id, f.estimasi_harga, f.alasan_pembelian,
-                    f.bank_id, f.nomor_rekening, f.atas_nama, f.vendor_id, f.vendor, f.link_title, f.link_url]);
+                    f.bank_id, f.nomor_rekening, f.atas_nama, f.receive_method, f.vendor_id, f.vendor, f.link_title, f.link_url]);
                 prId = r.insertId;
             } catch (e) { if (e.code !== "ER_DUP_ENTRY") throw e; }
         }
@@ -894,12 +907,12 @@ export const updatePR = async (req, res) => {
 
         await q(`UPDATE tr_purchase_request SET requires_spv=?, position_id=?, position_name=?, spv_employee_id=?, spv_name=?, requires_ga=?,
                     tanggal_pengajuan=COALESCE(?, tanggal_pengajuan), nama_barang=?, deskripsi=?, merk=?, qty=?, satuan_id=?, estimasi_harga=?,
-                    alasan_pembelian=?, bank_id=?, nomor_rekening=?, atas_nama=?, link_title=?, link_url=?,
+                    alasan_pembelian=?, bank_id=?, nomor_rekening=?, atas_nama=?, receive_method=?, link_title=?, link_url=?,
                     status=1, rejected_by=NULL, rejected_name=NULL, rejected_at=NULL, rejection_reason=NULL
                   WHERE pr_id=?`,
             [f.requires_spv, pos.position_id, pos.position_name, spv?.employee_id ?? null, spv?.full_name ?? null, f.requires_ga,
                 f.tanggal_pengajuan, f.nama_barang, f.deskripsi, f.merk, f.qty, f.satuan_id, f.estimasi_harga,
-                f.alasan_pembelian, f.bank_id, f.nomor_rekening, f.atas_nama, f.link_title, f.link_url, pr.pr_id]);
+                f.alasan_pembelian, f.bank_id, f.nomor_rekening, f.atas_nama, f.receive_method, f.link_title, f.link_url, pr.pr_id]);
         await syncHospitals(pr.pr_id, idList(req.body.hospital_ids));
         await saveFiles(pr.pr_id, req.files, "lampiran", me);
         const posNote = String(pr.position_name || "") !== pos.position_name ? `Jabatan: ${pr.position_name || "-"} → ${pos.position_name}` : null;
@@ -940,7 +953,7 @@ export const deleteAttachment = async (req, res) => {
             return res.status(403).json({ message: "Lampiran tidak bisa dihapus" });
         }
         await q(`DELETE FROM tr_purchase_request_attachment WHERE attachment_id = ?`, [att.attachment_id]);
-        removeFile(att.file_path);
+        if (!String(att.file_path).startsWith("/storage/")) removeFile(att.file_path); // file IKM-Mobile ada di server IKM
         await writeLog(pr.pr_id, "LAMPIRAN_DIHAPUS", me, att.original_name);
         res.json({ message: "Lampiran dihapus" });
     } catch (err) {
