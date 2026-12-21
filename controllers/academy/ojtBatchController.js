@@ -1,5 +1,5 @@
 import { academyPool, safeAcademyQuery } from "../../db/pool.js";
-import { getWaschenEmployees } from "./batchController.js";
+import { getAcademyEmployees } from "./batchController.js";
 import {
   assessmentCounts,
   checkCriteria,
@@ -56,10 +56,10 @@ async function checkTrainingBatch(trainingBatchId) {
 
 // ─── Pilihan untuk form ───────────────────────────────────────────────────
 
-/** Karyawan Waschen aktif (peserta dan pemantau) dan batch training yang bisa dikaitkan. */
+/** Karyawan aktif Waschen, Cleanox, dan IKM (peserta dan pemantau) dan batch training yang bisa dikaitkan. */
 export const getOjtBatchOptions = async (_req, res) => {
   try {
-    const employees = await getWaschenEmployees();
+    const employees = await getAcademyEmployees();
     const [trainingBatches] = await safeAcademyQuery(
       `SELECT tb.id, tb.start_at, ${TRAINING_BATCH_LABEL} AS label
        FROM tr_training_batch tb
@@ -70,7 +70,7 @@ export const getOjtBatchOptions = async (_req, res) => {
     );
 
     res.json({
-      employees: employees.map((e) => ({ employee_id: e.employee_id, full_name: e.full_name, position_name: e.position_name })),
+      employees: employees.map((e) => ({ employee_id: e.employee_id, full_name: e.full_name, position_name: e.position_name, unit: e.unit })),
       training_batches: trainingBatches,
     });
   } catch (err) {
@@ -207,12 +207,12 @@ export const createOjtBatch = async (req, res) => {
     const [[jenis]] = await safeAcademyQuery(`SELECT id, is_active FROM mst_ojt_criterion WHERE id = ?`, [body.criterion_id]);
     if (!jenis || !jenis.is_active) return res.status(400).json({ message: "Jenis tidak ditemukan atau nonaktif" });
 
-    const found = await getWaschenEmployees(body.employee_ids);
+    const found = await getAcademyEmployees(body.employee_ids);
     const problem =
       (await checkTrainingBatch(body.training_batch_id)) ??
       (await checkCriteria([jenis.id])) ??
       (await checkObservers(body.observer_ids)) ??
-      (found.length === body.employee_ids.length ? null : "Ada peserta yang bukan karyawan Waschen aktif");
+      (found.length === body.employee_ids.length ? null : "Ada peserta yang bukan karyawan Waschen, Cleanox, atau IKM aktif");
     if (problem) return res.status(400).json({ message: problem });
 
     const userId = req.session.employeeId;
@@ -301,11 +301,11 @@ export const updateOjtBatch = async (req, res) => {
       return await fail(400, "Ada peserta yang sudah punya nilai atau foto, tidak bisa dikeluarkan");
     }
 
-    const foundAdded = addedEmployees.length ? await getWaschenEmployees(addedEmployees) : [];
+    const foundAdded = addedEmployees.length ? await getAcademyEmployees(addedEmployees) : [];
     const problem =
       (await checkTrainingBatch(body.training_batch_id)) ??
       (perBatchObservers ? await checkObservers(body.observer_ids) : null) ??
-      (foundAdded.length === addedEmployees.length ? null : "Ada peserta yang bukan karyawan Waschen aktif");
+      (foundAdded.length === addedEmployees.length ? null : "Ada peserta yang bukan karyawan Waschen, Cleanox, atau IKM aktif");
     if (problem) return await fail(400, problem);
 
     const userId = req.session.employeeId;

@@ -1,4 +1,4 @@
-// Aturan OJT Alora Academy. Salinan dari waschen-mobile/api/utils/academyOjt.js (di sana tanpa validateOjtPayload dan validateSubskillTopic):
+// Aturan OJT Alora Academy. Salinan dari waschen-mobile/api/utils/academyOjt.js (di sana tanpa validateOjtPayload):
 // kalau aturan berubah, ubah keduanya bersamaan.
 import { averageScore } from "./academyScoring.js";
 
@@ -123,14 +123,20 @@ export function validateOjtPayload(body) {
 }
 
 /**
- * Topik sub-skill: wajib, harus milik jenis training yang ditautkan ke jenis OJT, dan aktif (kecuali allowInactive untuk topik lama yang tidak berubah).
- * topic = baris mst_training_topic ({ training_id, is_active }) atau undefined bila tidak ditemukan. Mengembalikan pesan error, atau null.
+ * Pilihan topik dan indikator satu jenis OJT: [{ topic_id, indicator_ids }]. validByTopic = Map id topik aktif training -> Set id
+ * indikator aktif topik itu. Tiap topik wajib punya minimal satu indikator terpilih. Mengembalikan pesan error, atau null.
  */
-export function validateSubskillTopic(trainingId, topic, topicId, { allowInactive = false } = {}) {
-  if (!trainingId) return "Pilih jenis training untuk jenis ini dulu";
-  if (topicId === null || topicId === undefined || topicId === "") return "Topik wajib dipilih";
-  if (!topic || topic.training_id !== trainingId || (!topic.is_active && !allowInactive)) {
-    return "Topik tidak valid untuk jenis training ini";
+export function validateCriterionTopics(topics, validByTopic) {
+  if (!Array.isArray(topics)) return "Topik tidak valid";
+  const topicIds = topics.map((t) => t?.topic_id);
+  if (!topicIds.every(Number.isInteger) || new Set(topicIds).size !== topicIds.length) return "Topik tidak valid";
+  for (const t of topics) {
+    const valid = validByTopic.get(t.topic_id);
+    if (!valid) return "Topik harus aktif dan milik jenis training jenis ini";
+    const ids = t.indicator_ids;
+    if (!Array.isArray(ids) || !ids.every(Number.isInteger) || new Set(ids).size !== ids.length) return "Indikator tidak valid";
+    if (!ids.length) return "Topik yang dipilih wajib punya minimal satu indikator terpilih";
+    if (!ids.every((id) => valid.has(id))) return "Indikator harus aktif dan milik topiknya";
   }
   return null;
 }

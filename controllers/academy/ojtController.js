@@ -1,5 +1,5 @@
 import { academyPool, safeAcademyQuery, safeQuery } from "../../db/pool.js";
-import { getWaschenEmployees } from "./batchController.js";
+import { getAcademyEmployees } from "./batchController.js";
 import { buildAttendancePhotoUrl } from "../MyWaschen/HRIS/hrisAssetHelpers.js";
 import {
   addDays,
@@ -8,8 +8,8 @@ import {
   ojtPhase,
   scorableDates,
   summarizeCriterion,
+  validateCriterionTopics,
   validateSubskillOrder,
-  validateSubskillTopic,
 } from "./utils/academyOjt.js";
 
 const MAX_NAME_LENGTH = 200;
@@ -69,14 +69,37 @@ export const getOjtCriteria = async (req, res) => {
        FROM mst_ojt_subskill s LEFT JOIN mst_training_topic tp ON tp.id = s.topic_id
        ORDER BY s.sort_order, s.id`
     );
+    // Topik yang dicentang per jenis, dan indikator yang dipilih (sumber sub-skill OJT baru).
+    const [topics] = await safeAcademyQuery(
+      `SELECT ct.criterion_id, tp.id, tp.name,
+              (SELECT COUNT(*) FROM mst_ojt_criterion_indicator ci JOIN mst_topic_indicator ti ON ti.id = ci.topic_indicator_id AND ti.is_active = 1
+               WHERE ci.criterion_id = ct.criterion_id AND ti.topic_id = tp.id) AS indicator_count
+       FROM mst_ojt_criterion_topic ct JOIN mst_training_topic tp ON tp.id = ct.topic_id
+       ORDER BY tp.id`
+    );
+    const [indicators] = await safeAcademyQuery(
+      `SELECT ci.criterion_id, ti.id, ti.indicator_text, ti.topic_id, tp.name AS topic_name
+       FROM mst_ojt_criterion_indicator ci
+       JOIN mst_topic_indicator ti ON ti.id = ci.topic_indicator_id AND ti.is_active = 1
+       JOIN mst_training_topic tp ON tp.id = ti.topic_id
+       ORDER BY ti.topic_id, ti.sort_order, ti.id`
+    );
     res.json({
-      data: rows.map((r) => ({
-        ...r,
-        is_active: Boolean(r.is_active),
-        subskills: subskills
-          .filter((s) => s.criterion_id === r.id)
-          .map((s) => ({ id: s.id, name: s.name, is_active: Boolean(s.is_active), topic_id: s.topic_id, topic_name: s.topic_name })),
-      })),
+      data: rows.map((r) => {
+        const ownTopics = topics.filter((t) => t.criterion_id === r.id);
+        return {
+          ...r,
+          is_active: Boolean(r.is_active),
+          topic_ids: ownTopics.map((t) => t.id),
+          topics: ownTopics.map((t) => ({ id: t.id, name: t.name, indicator_count: t.indicator_count })),
+          indicators: indicators
+            .filter((i) => i.criterion_id === r.id)
+            .map((i) => ({ id: i.id, indicator_text: i.indicator_text, topic_id: i.topic_id, topic_name: i.topic_name })),
+          subskills: subskills
+            .filter((s) => s.criterion_id === r.id)
+            .map((s) => ({ id: s.id, name: s.name, is_active: Boolean(s.is_active), topic_id: s.topic_id, topic_name: s.topic_name })),
+        };
+      }),
     });
   } catch (err) {
     console.error("getOjtCriteria error:", err);
@@ -90,7 +113,9 @@ export const getOjtCriterionById = async (req, res) => {
     const [[row]] = await safeAcademyQuery(
       `SELECT c.id, c.master_id, m.name AS master_name, c.name, c.is_active, c.training_id, t.name AS training_name,
               (SELECT COUNT(*) FROM tr_ojt_batch b WHERE b.criterion_id = c.id) AS batch_count,
-              (SELECT COUNT(*) FROM mst_ojt_subskill s WHERE s.criterion_id = c.id) AS subskill_count
+              (SELECT COUNT(*) FROM mst_ojt_subskill s WHERE s.criterion_id = c.id AND s.is_active = 1)
+              + (SELECT COUNT(*) FROM mst_ojt_criterion_indicator ci JOIN mst_topic_indicator ti ON ti.id = ci.topic_indicator_id AND ti.is_active = 1
+                 WHERE ci.criterion_id = c.id) AS subskill_count
        FROM mst_ojt_criterion c JOIN mst_ojt_master m ON m.id = c.master_id
        LEFT JOIN mst_training t ON t.id = c.training_id WHERE c.id = ?`,
       [req.params.id]
@@ -155,10 +180,11 @@ export const updateOjtCriterion = async (req, res) => {
       problem = await checkTrainingId(trainingId);
       if (!problem) {
         const [[{ withTopic }]] = await safeAcademyQuery(
-          `SELECT COUNT(*) AS withTopic FROM mst_ojt_subskill WHERE criterion_id = ? AND topic_id IS NOT NULL`,
-          [current.id]
+          `SELECT (SELECT COUNT(*) FROM mst_ojt_subskill WHERE criterion_id = ? AND topic_id IS NOT NULL)
+                + (SELECT COUNT(*) FROM mst_ojt_criterion_topic WHERE criterion_id = ?) AS withTopic`,
+          [current.id, current.id]
         );
-        if (withTopic) problem = "Training tidak bisa diganti karena sub-skill sudah punya topik";
+        if (withTopic) problem = "Training tidak bisa diganti karena topik sudah dipilih";
       }
     }
     if (problem) return res.status(400).json({ message: problem });
@@ -187,8 +213,10 @@ export const deleteOjtCriterion = async (req, res) => {
       `SELECT (SELECT COUNT(*) FROM mst_ojt_subskill WHERE criterion_id = ?)
             + (SELECT COUNT(*) FROM tr_ojt_subskill WHERE criterion_id = ?)
             + (SELECT COUNT(*) FROM tr_ojt_photo WHERE criterion_id = ?)
-            + (SELECT COUNT(*) FROM tr_ojt_batch WHERE criterion_id = ?) AS used`,
-      [criterion.id, criterion.id, criterion.id, criterion.id]
+            + (SELECT COUNT(*) FROM tr_ojt_batch WHERE criterion_id = ?)
+            + (SELECT COUNT(*) FROM mst_ojt_criterion_topic WHERE criterion_id = ?)
+            + (SELECT COUNT(*) FROM mst_ojt_criterion_indicator WHERE criterion_id = ?) AS used`,
+      [criterion.id, criterion.id, criterion.id, criterion.id, criterion.id, criterion.id]
     );
     if (used) return res.status(400).json({ message: "Jenis sudah punya isi, nonaktifkan saja" });
 
@@ -211,35 +239,56 @@ async function checkSubskillName(criterionId, name, exceptId = 0) {
   return same.length ? "Sub-skill dengan nama itu sudah ada di kriteria ini" : null;
 }
 
-/** Topik sub-skill harus topik aktif milik jenis training jenis OJT-nya (allowInactive: topik lama yang tidak berubah). */
-async function checkSubskillTopic(trainingId, topicId, allowInactive = false) {
-  const [[topic]] = Number.isInteger(topicId)
-    ? await safeAcademyQuery(`SELECT training_id, is_active FROM mst_training_topic WHERE id = ?`, [topicId])
-    : [[undefined]];
-  return validateSubskillTopic(trainingId, topic, topicId, { allowInactive });
-}
-
-export const createOjtSubskill = async (req, res) => {
+/**
+ * Topik jenis OJT: sub-skill OJT baru berasal dari indikator topik-topik ini (Master Topik).
+ * Body { topics: [{ topic_id, indicator_ids }] }: topik aktif milik jenis training jenis OJT ini, tiap topik minimal satu indikator terpilih.
+ */
+export const setOjtCriterionTopics = async (req, res) => {
+  const conn = await academyPool.getConnection();
   try {
-    const [[criterion]] = await safeAcademyQuery(`SELECT id, training_id FROM mst_ojt_criterion WHERE id = ?`, [req.params.id]);
-    if (!criterion) return res.status(404).json({ message: "Kriteria tidak ditemukan" });
+    const [[criterion]] = await conn.query(`SELECT id, training_id FROM mst_ojt_criterion WHERE id = ?`, [req.params.id]);
+    if (!criterion) return res.status(404).json({ message: "Jenis tidak ditemukan" });
+    if (!criterion.training_id) return res.status(400).json({ message: "Pilih jenis training untuk jenis ini dulu" });
 
-    const name = String(req.body.name ?? "").trim();
-    const problem = (await checkSubskillName(criterion.id, name)) ?? (await checkSubskillTopic(criterion.training_id, req.body.topic_id));
+    const topics = req.body.topics;
+    const [activeTopics] = await conn.query(
+      `SELECT id FROM mst_training_topic WHERE training_id = ? AND is_active = 1`,
+      [criterion.training_id]
+    );
+    const [activeIndicators] = await conn.query(
+      `SELECT ti.id, ti.topic_id FROM mst_topic_indicator ti JOIN mst_training_topic tp ON tp.id = ti.topic_id
+       WHERE tp.training_id = ? AND tp.is_active = 1 AND ti.is_active = 1`,
+      [criterion.training_id]
+    );
+    const validByTopic = new Map(activeTopics.map((t) => [t.id, new Set()]));
+    for (const ind of activeIndicators) validByTopic.get(ind.topic_id).add(ind.id);
+    const problem = validateCriterionTopics(topics, validByTopic);
     if (problem) return res.status(400).json({ message: problem });
 
-    const [[{ next }]] = await safeAcademyQuery(
-      `SELECT COALESCE(MAX(sort_order), 0) + 1 AS next FROM mst_ojt_subskill WHERE criterion_id = ?`,
-      [criterion.id]
-    );
-    const [result] = await safeAcademyQuery(
-      `INSERT INTO mst_ojt_subskill (criterion_id, topic_id, name, sort_order, created_by) VALUES (?, ?, ?, ?, ?)`,
-      [criterion.id, req.body.topic_id, name, next, req.session.employeeId]
-    );
-    res.status(201).json({ id: result.insertId, message: "Sub-skill ditambahkan" });
+    await conn.beginTransaction();
+    await conn.query(`DELETE FROM mst_ojt_criterion_indicator WHERE criterion_id = ?`, [criterion.id]);
+    await conn.query(`DELETE FROM mst_ojt_criterion_topic WHERE criterion_id = ?`, [criterion.id]);
+    for (const t of topics) {
+      await conn.query(`INSERT INTO mst_ojt_criterion_topic (criterion_id, topic_id, created_by) VALUES (?, ?, ?)`, [
+        criterion.id,
+        t.topic_id,
+        req.session.employeeId,
+      ]);
+      for (const indicatorId of t.indicator_ids) {
+        await conn.query(
+          `INSERT INTO mst_ojt_criterion_indicator (criterion_id, topic_indicator_id, created_by) VALUES (?, ?, ?)`,
+          [criterion.id, indicatorId, req.session.employeeId]
+        );
+      }
+    }
+    await conn.commit();
+    res.json({ message: "Topik disimpan" });
   } catch (err) {
-    console.error("createOjtSubskill error:", err);
-    res.status(500).json({ message: "Gagal menambah sub-skill" });
+    await conn.rollback();
+    console.error("setOjtCriterionTopics error:", err);
+    res.status(500).json({ message: "Gagal menyimpan topik" });
+  } finally {
+    conn.release();
   }
 };
 
@@ -278,28 +327,17 @@ export const reorderOjtSubskills = async (req, res) => {
 
 export const updateOjtSubskill = async (req, res) => {
   try {
-    const [[current]] = await safeAcademyQuery(`SELECT id, criterion_id, topic_id, name, is_active FROM mst_ojt_subskill WHERE id = ?`, [
+    const [[current]] = await safeAcademyQuery(`SELECT id, criterion_id, name, is_active FROM mst_ojt_subskill WHERE id = ?`, [
       req.params.id,
     ]);
     if (!current) return res.status(404).json({ message: "Sub-skill tidak ditemukan" });
 
     const name = req.body.name === undefined ? current.name : String(req.body.name).trim();
     const isActive = req.body.is_active === undefined ? current.is_active : req.body.is_active ? 1 : 0;
-    const topicId = req.body.topic_id === undefined ? current.topic_id : req.body.topic_id;
-    let problem = await checkSubskillName(current.criterion_id, name, current.id);
-    // Sub-skill nonaktif boleh tanpa topik; yang aktif wajib bertopik.
-    if (!problem && isActive) {
-      const [[criterion]] = await safeAcademyQuery(`SELECT training_id FROM mst_ojt_criterion WHERE id = ?`, [current.criterion_id]);
-      problem = await checkSubskillTopic(criterion.training_id, topicId, topicId === current.topic_id);
-    }
+    const problem = await checkSubskillName(current.criterion_id, name, current.id);
     if (problem) return res.status(400).json({ message: problem });
 
-    await safeAcademyQuery(`UPDATE mst_ojt_subskill SET name = ?, is_active = ?, topic_id = ? WHERE id = ?`, [
-      name,
-      isActive,
-      topicId ?? null,
-      current.id,
-    ]);
+    await safeAcademyQuery(`UPDATE mst_ojt_subskill SET name = ?, is_active = ? WHERE id = ?`, [name, isActive, current.id]);
     res.json({ message: "Sub-skill diperbarui" });
   } catch (err) {
     console.error("updateOjtSubskill error:", err);
@@ -308,6 +346,14 @@ export const updateOjtSubskill = async (req, res) => {
 };
 
 // ─── OJT per orang ────────────────────────────────────────────────────────
+
+const CLEANOX_OJT_PATH_PREFIX = "/cleanox-uploads/";
+
+/** Foto unggahan cleanox-app ada di server cleanox-app (CLEANOX_APP_API_URL), selain itu di Waschen Mobile. */
+const ojtPhotoUrl = (req, photo) =>
+  photo.photo_path.startsWith(CLEANOX_OJT_PATH_PREFIX)
+    ? `${String(process.env.CLEANOX_APP_API_URL || "").trim().replace(/\/+$/, "")}${photo.photo_path}/${encodeURIComponent(photo.photo_name)}`
+    : buildAttendancePhotoUrl(req, photo.photo_path, photo.photo_name);
 
 export const getOjtById = async (req, res) => {
   try {
@@ -369,7 +415,7 @@ export const getOjtById = async (req, res) => {
               .filter((p) => p.criterion_id === criterionId && p.photo_date === date)
               .map((p) => ({
                 id: p.id,
-                url: buildAttendancePhotoUrl(req, p.photo_path, p.photo_name),
+                url: ojtPhotoUrl(req, p),
                 taken_by_name: names.get(p.taken_by) ?? null,
                 taken_at: p.created_at,
               })),
@@ -410,24 +456,25 @@ export const getOjtById = async (req, res) => {
   }
 };
 
-/** Pemantau harus karyawan Waschen aktif. Mengembalikan pesan error atau null. */
+/** Pemantau harus karyawan Waschen, Cleanox, atau IKM aktif. Mengembalikan pesan error atau null. */
 export async function checkObservers(observerIds) {
-  const found = await getWaschenEmployees(observerIds);
-  return found.length === observerIds.length ? null : "Ada pemantau yang bukan karyawan Waschen aktif";
+  const found = await getAcademyEmployees(observerIds);
+  return found.length === observerIds.length ? null : "Ada pemantau yang bukan karyawan Waschen, Cleanox, atau IKM aktif";
 }
 
-/** Kriteria harus ada, aktif, dan punya minimal satu sub-skill aktif. Mengembalikan pesan error atau null. */
+/** Kriteria harus ada, aktif, dan punya minimal satu sumber: sub-skill lama yang aktif atau indikator aktif dari topik yang dicentang. Mengembalikan pesan error atau null. */
 export async function checkCriteria(criterionIds) {
   const [rows] = await safeAcademyQuery(
     `SELECT c.id FROM mst_ojt_criterion c
      WHERE c.id IN (?) AND c.is_active = 1
-       AND EXISTS (SELECT 1 FROM mst_ojt_subskill s WHERE s.criterion_id = c.id AND s.is_active = 1)
-       AND NOT EXISTS (SELECT 1 FROM mst_ojt_subskill s2 WHERE s2.criterion_id = c.id AND s2.is_active = 1 AND s2.topic_id IS NULL)`,
+       AND (EXISTS (SELECT 1 FROM mst_ojt_subskill s WHERE s.criterion_id = c.id AND s.is_active = 1)
+         OR EXISTS (SELECT 1 FROM mst_ojt_criterion_indicator ci JOIN mst_topic_indicator ti ON ti.id = ci.topic_indicator_id AND ti.is_active = 1
+                    WHERE ci.criterion_id = c.id))`,
     [criterionIds]
   );
   return rows.length === criterionIds.length
     ? null
-    : "Ada kriteria yang tidak ditemukan, nonaktif, belum punya sub-skill, atau ada sub-skill aktif tanpa topik";
+    : "Ada kriteria yang tidak ditemukan, nonaktif, atau belum punya sub-skill atau indikator topik";
 }
 
 export const insertRows = (conn, table, column, ojtId, values, userId) =>
@@ -438,12 +485,24 @@ export const insertRows = (conn, table, column, ojtId, values, userId) =>
   );
 
 /** Menyalin sub-skill aktif dari kriteria terpilih ke OJT ini. Setelah ini daftar OJT tidak ikut berubah bila master berubah. */
-export const snapshotSubskills = (conn, ojtId, criterionIds, userId) =>
-  conn.query(
+export async function snapshotSubskills(conn, ojtId, criterionIds, userId) {
+  // Sub-skill lama (diketik sebelum indikator pindah ke master).
+  await conn.query(
     `INSERT INTO tr_ojt_subskill (ojt_id, criterion_id, subskill_id, criterion_name, name, sort_order, created_by)
      SELECT ?, c.id, s.id, c.name, s.name, s.sort_order, ?
      FROM mst_ojt_subskill s JOIN mst_ojt_criterion c ON c.id = s.criterion_id
      WHERE s.is_active = 1 AND c.id IN (?)`,
     [ojtId, userId, criterionIds]
   );
+  // Indikator aktif yang dipilih di jenis OJT; urutan sesudah sub-skill lama.
+  await conn.query(
+    `INSERT INTO tr_ojt_subskill (ojt_id, criterion_id, subskill_id, topic_indicator_id, criterion_name, name, sort_order, created_by)
+     SELECT ?, c.id, NULL, ti.id, c.name, ti.indicator_text, 1000 + ROW_NUMBER() OVER (ORDER BY c.id, ti.topic_id, ti.sort_order, ti.id), ?
+     FROM mst_ojt_criterion_indicator ci
+     JOIN mst_ojt_criterion c ON c.id = ci.criterion_id
+     JOIN mst_topic_indicator ti ON ti.id = ci.topic_indicator_id AND ti.is_active = 1
+     WHERE c.id IN (?)`,
+    [ojtId, userId, criterionIds]
+  );
+}
 

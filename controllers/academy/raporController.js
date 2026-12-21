@@ -2,7 +2,7 @@ import { safeAcademyQuery as query, safeQuery } from "../../db/pool.js";
 import { mstOutlet } from "../../utils/outletSource.js";
 import { averageScore } from "./utils/academyScoring.js";
 import { groupSikap, isAdditional, ojtProgress, pickGapAndBest } from "./utils/academyRapor.js";
-import { getWaschenEmployees } from "./batchController.js";
+import { academyOutletName, getAcademyEmployees } from "./batchController.js";
 
 // Aturan rapor sama dengan waschen-mobile/api/controllers/academy/rapor.controller.js. Ubah keduanya bersamaan.
 const round1 = (value) => Math.round((Number(value) + Number.EPSILON) * 10) / 10;
@@ -14,6 +14,20 @@ async function positionNames() {
   const [rows] = await query(`SELECT name, role_key FROM mst_sm_position WHERE is_active = 1 AND role_key IS NOT NULL ORDER BY id`);
   const names = new Map();
   for (const r of rows) if (!names.has(r.role_key)) names.set(r.role_key, r.name);
+  return names;
+}
+
+/** Karyawan Cleanox dan IKM tidak punya Bagian: nama posisi aktif pertama (sort_order, nama) yang mereka ikuti dari penugasan admin. */
+async function assignedPositionNames(employeeIds) {
+  if (!employeeIds.length) return new Map();
+  const [rows] = await query(
+    `SELECT pe.employee_id, sp.name
+     FROM mst_sm_position_employee pe JOIN mst_sm_position sp ON sp.id = pe.position_id AND sp.is_active = 1
+     WHERE pe.employee_id IN (?) ORDER BY sp.sort_order, sp.name`,
+    [employeeIds]
+  );
+  const names = new Map();
+  for (const r of rows) if (!names.has(r.employee_id)) names.set(r.employee_id, r.name);
   return names;
 }
 
@@ -156,15 +170,15 @@ async function loadPositions(employeeId, employeeRole) {
   return { positions, items, sikapEntries };
 }
 
-/** Rapor satu karyawan Waschen: training, OJT, peran mentor, kompetensi per posisi, dan sikap. */
+/** Rapor satu karyawan Waschen, Cleanox, atau IKM: training, OJT, peran mentor, kompetensi per posisi, dan sikap. */
 export const getRaporDetail = async (req, res) => {
   try {
     const employeeId = Number(req.params.employeeId);
     if (!Number.isInteger(employeeId) || employeeId <= 0) return res.status(400).json({ message: "ID karyawan tidak valid" });
-    const [employee] = await getWaschenEmployees([employeeId]);
+    const [employee] = await getAcademyEmployees([employeeId]);
     if (!employee) return res.status(404).json({ message: "Karyawan tidak ditemukan" });
 
-    const [outlets, positions] = await Promise.all([outletNames(), positionNames()]);
+    const [outlets, positions, assigned] = await Promise.all([outletNames(), positionNames(), assignedPositionNames([employeeId])]);
     const role = employee.role ?? null;
     const [training, ojt, mentor, skill] = await Promise.all([
       loadTraining(employeeId),
@@ -180,9 +194,9 @@ export const getRaporDetail = async (req, res) => {
       data: {
         profile: {
           full_name: employee.full_name,
-          outlet_name: outlets.get(employee.outlet_id) ?? null,
+          outlet_name: academyOutletName(employee, outlets),
           role,
-          position_name: positions.get(role) ?? role,
+          position_name: employee.unit === "Waschen" ? positions.get(role) ?? role : assigned.get(employeeId) ?? null,
         },
         gap,
         best,
@@ -199,7 +213,7 @@ export const getRaporDetail = async (req, res) => {
   }
 };
 
-/** Daftar karyawan Waschen yang punya data Academy, dengan posisi (bintang) dan nilai sikap. Query massal, bukan per karyawan. */
+/** Daftar karyawan Waschen, Cleanox, dan IKM yang punya data Academy, dengan posisi (bintang) dan nilai sikap. Query massal, bukan per karyawan. */
 export const getRaporList = async (_req, res) => {
   try {
     const [[participants], [ojts], [assessed], [mentors]] = await Promise.all([
@@ -215,13 +229,14 @@ export const getRaporList = async (_req, res) => {
     const ids = [...new Set([...participants, ...ojts, ...assessed, ...mentors].map((r) => r.employee_id))];
     if (!ids.length) return res.json({ rows: [] });
 
-    const employees = await getWaschenEmployees(ids);
+    const employees = await getAcademyEmployees(ids);
     const known = employees.map((e) => e.employee_id);
     if (!known.length) return res.json({ rows: [] });
 
-    const [outlets, names, [positions], [matrixSikap], [trainingSikap]] = await Promise.all([
+    const [outlets, names, assigned, [positions], [matrixSikap], [trainingSikap]] = await Promise.all([
       outletNames(),
       positionNames(),
+      assignedPositionNames(known),
       query(
         `SELECT a.employee_id, sp.name, sp.role_key, a.score, a.star
          FROM tr_sm_assessment a
@@ -257,9 +272,9 @@ export const getRaporList = async (_req, res) => {
       return {
         employee_id: e.employee_id,
         full_name: e.full_name,
-        outlet_name: outlets.get(e.outlet_id) ?? null,
+        outlet_name: academyOutletName(e, outlets),
         role: e.role ?? null,
-        position_name: names.get(e.role) ?? e.role ?? null,
+        position_name: e.unit === "Waschen" ? names.get(e.role) ?? e.role ?? null : assigned.get(e.employee_id) ?? null,
         positions: positions
           .filter((p) => p.employee_id === e.employee_id)
           .map((p) => ({ name: p.name, star: p.star, score: Number(p.score), additional: isAdditional(p.role_key, e.role) })),

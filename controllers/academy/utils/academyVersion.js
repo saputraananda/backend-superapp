@@ -1,15 +1,18 @@
 const PHASES = ["PRE", "POST"];
 const QUESTION_TYPES = ["SINGLE", "MULTI", "ESSAY"];
 const FEEDBACK_TYPES = ["SCALE", "OPEN"];
-const INDICATOR_CATEGORIES = ["PRAKTIK", "SIKAP"];
 
 const isBlank = (value) => !String(value ?? "").trim();
 const isFilled = (value) => value !== "" && value !== null && value !== undefined;
 const isScore = (value) => isFilled(value) && Number(value) >= 0 && Number(value) <= 100;
 const isWeight = (value) => isFilled(value) && Number.isInteger(Number(value)) && Number(value) >= 0 && Number(value) <= 100;
 
-/** Mengembalikan pesan error, atau null kalau valid. topicIds = topik milik training ini, criterionIds = kriteria di Master Sikap. */
-export function validateTrainingContent(content, topicIds, criterionIds = []) {
+/**
+ * Mengembalikan pesan error, atau null kalau valid. topicIds = topik milik training ini.
+ * validIndicators = { topic: id indikator Praktik aktif milik topik training, sikap: id indikator Sikap aktif }.
+ * Indikator mentor tidak diketik di sini: admin memilih dari master lewat topic_indicator_ids dan sikap_indicator_ids.
+ */
+export function validateTrainingContent(content, topicIds, validIndicators = { topic: [], sikap: [] }) {
   const {
     pass_score,
     pass_with_fix_score,
@@ -17,7 +20,8 @@ export function validateTrainingContent(content, topicIds, criterionIds = []) {
     attitude_weight,
     questions = [],
     feedback_questions = [],
-    indicators = [],
+    topic_indicator_ids = [],
+    sikap_indicator_ids = [],
   } = content;
   const validTopic = (id) => topicIds.includes(Number(id));
 
@@ -54,24 +58,41 @@ export function validateTrainingContent(content, topicIds, criterionIds = []) {
     if (isBlank(f.question_text)) return `${label}: teks wajib diisi`;
   }
 
-  for (const [index, i] of indicators.entries()) {
-    const label = `Indikator mentor ${index + 1}`;
-    if (!INDICATOR_CATEGORIES.includes(i.category)) return `${label}: kategori tidak dikenal`;
-    if (i.category === "PRAKTIK" && !validTopic(i.topic_id)) return `${label}: topik tidak valid`;
-    if (i.category === "SIKAP") {
-      // Kriteria wajib, topik opsional.
-      if (!isFilled(i.sikap_criterion_id)) return `${label}: kriteria sikap wajib dipilih`;
-      if (!criterionIds.includes(Number(i.sikap_criterion_id))) return `${label}: kriteria sikap tidak valid`;
-      if (isFilled(i.topic_id) && !validTopic(i.topic_id)) return `${label}: topik tidak valid`;
-    }
-    if (isBlank(i.indicator_text)) return `${label}: teks wajib diisi`;
+  for (const [picked, valid] of [
+    [topic_indicator_ids, validIndicators.topic],
+    [sikap_indicator_ids, validIndicators.sikap],
+  ]) {
+    if (!Array.isArray(picked)) return "Indikator tidak valid";
+    if (picked.some((id) => !valid.includes(Number(id)))) return "Indikator tidak valid";
+    if (new Set(picked.map(Number)).size !== picked.length) return "Indikator dipilih dua kali";
   }
 
   return null;
 }
 
-async function writeVersionChildren(conn, versionId, content, userId) {
-  const { questions = [], feedback_questions = [], indicators = [] } = content;
+/** Salinan beku indikator mentor dari master: hanya indikator Praktik dan Sikap yang dipilih admin. */
+async function copyMentorIndicators(conn, versionId, topicIndicatorIds, sikapIndicatorIds, userId) {
+  if (topicIndicatorIds.length) {
+    await conn.query(
+      `INSERT INTO mst_mentor_indicator (version_id, category, topic_id, topic_indicator_id, indicator_text, sort_order, created_by)
+       SELECT ?, 'PRAKTIK', ti.topic_id, ti.id, ti.indicator_text, ROW_NUMBER() OVER (ORDER BY ti.topic_id, ti.sort_order, ti.id) - 1, ?
+       FROM mst_topic_indicator ti WHERE ti.id IN (?)`,
+      [versionId, userId, topicIndicatorIds]
+    );
+  }
+  if (!sikapIndicatorIds.length) return;
+  // Sikap menyusul setelah Praktik: sort_order mulai dari jumlah baris yang sudah ada di versi ini.
+  const [[{ offset }]] = await conn.query(`SELECT COUNT(*) AS offset FROM mst_mentor_indicator WHERE version_id = ?`, [versionId]);
+  await conn.query(
+    `INSERT INTO mst_mentor_indicator (version_id, category, sikap_criterion_id, sikap_indicator_id, indicator_text, sort_order, created_by)
+     SELECT ?, 'SIKAP', si.criterion_id, si.id, si.indicator_text, ? + ROW_NUMBER() OVER (ORDER BY si.criterion_id, si.sort_order, si.id) - 1, ?
+     FROM mst_sikap_indicator si WHERE si.id IN (?)`,
+    [versionId, offset, userId, sikapIndicatorIds]
+  );
+}
+
+async function writeVersionChildren(conn, versionId, trainingId, content, userId) {
+  const { questions = [], feedback_questions = [], topic_indicator_ids = [], sikap_indicator_ids = [] } = content;
 
   for (const [order, q] of questions.entries()) {
     const type = q.type ?? "SINGLE";
@@ -109,21 +130,7 @@ async function writeVersionChildren(conn, versionId, content, userId) {
     );
   }
 
-  for (const [order, i] of indicators.entries()) {
-    await conn.query(
-      `INSERT INTO mst_mentor_indicator (version_id, category, topic_id, sikap_criterion_id, indicator_text, sort_order, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [
-        versionId,
-        i.category,
-        isFilled(i.topic_id) ? i.topic_id : null,
-        i.category === "SIKAP" && isFilled(i.sikap_criterion_id) ? i.sikap_criterion_id : null,
-        i.indicator_text,
-        order,
-        userId,
-      ]
-    );
-  }
+  await copyMentorIndicators(conn, versionId, topic_indicator_ids.map(Number), sikap_indicator_ids.map(Number), userId);
 }
 
 /**
@@ -137,8 +144,20 @@ export async function saveVersionContent(conn, trainingId, content, userId) {
   if (!trainings.length) return { notFound: true };
 
   const [topics] = await conn.query(`SELECT id FROM mst_training_topic WHERE training_id = ?`, [trainingId]);
-  const [criteria] = await conn.query(`SELECT id FROM mst_sikap_criterion`);
-  const error = validateTrainingContent(content, topics.map((t) => t.id), criteria.map((c) => c.id));
+  // Hanya indikator aktif milik topik aktif training ini (Praktik) dan kriteria aktif (Sikap) yang boleh dipilih.
+  const [topicIndicators] = await conn.query(
+    `SELECT ti.id FROM mst_topic_indicator ti JOIN mst_training_topic tp ON tp.id = ti.topic_id
+     WHERE tp.training_id = ? AND tp.is_active = 1 AND ti.is_active = 1`,
+    [trainingId]
+  );
+  const [sikapIndicators] = await conn.query(
+    `SELECT si.id FROM mst_sikap_indicator si JOIN mst_sikap_criterion c ON c.id = si.criterion_id
+     WHERE si.is_active = 1 AND c.is_active = 1`
+  );
+  const error = validateTrainingContent(content, topics.map((t) => t.id), {
+    topic: topicIndicators.map((r) => r.id),
+    sikap: sikapIndicators.map((r) => r.id),
+  });
   if (error) return { error };
 
   const [[latest]] = await conn.query(
@@ -155,7 +174,7 @@ export async function saveVersionContent(conn, trainingId, content, userId) {
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [trainingId, versionNo, pass_score, pass_with_fix_score, practice_weight, attitude_weight, userId]
     );
-    await writeVersionChildren(conn, inserted.insertId, content, userId);
+    await writeVersionChildren(conn, inserted.insertId, trainingId, content, userId);
     return { versionId: inserted.insertId, versionNo, isNewVersion: true };
   }
 
@@ -170,6 +189,6 @@ export async function saveVersionContent(conn, trainingId, content, userId) {
   await conn.query(`DELETE FROM mst_question WHERE version_id = ?`, [latest.id]);
   await conn.query(`DELETE FROM mst_feedback_question WHERE version_id = ?`, [latest.id]);
   await conn.query(`DELETE FROM mst_mentor_indicator WHERE version_id = ?`, [latest.id]);
-  await writeVersionChildren(conn, latest.id, content, userId);
+  await writeVersionChildren(conn, latest.id, trainingId, content, userId);
   return { versionId: latest.id, versionNo: latest.version_no, isNewVersion: false };
 }

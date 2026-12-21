@@ -6,8 +6,14 @@ import { matchKeywords } from "./utils/academyEssay.js";
 import { computeParticipantScores, questionMaxPoints, testScoreFromAnswers } from "./utils/academyScoring.js";
 
 import { mstOutlet } from "../../utils/outletSource.js";
-// Peserta Academy hanya karyawan Waschen (sama dengan WASCHEN_COMPANY_ID di waschen-mobile).
-const WASCHEN_COMPANY_ID = 5;
+import { ACADEMY_COMPANY_IDS, WASCHEN_COMPANY_ID, companyUnit } from "./utils/academyCompany.js";
+// Peserta Academy: karyawan Waschen, Cleanox, dan IKM. WASCHEN_COMPANY_ID juga dipakai untuk pengajuan training lama (Waschen saja).
+
+/** Nama unit Cleanox atau IKM (tanpa cabang); null untuk Waschen atau perusahaan lain. */
+const nonWaschenUnit = (companyId) => {
+  const unit = companyUnit(companyId);
+  return unit === "Waschen" ? null : unit;
+};
 
 const groupBy = (rows, key) => {
   const groups = new Map();
@@ -18,32 +24,40 @@ const groupBy = (rows, key) => {
   return groups;
 };
 
-/** Karyawan Waschen aktif beserta cabangnya. Cabang ada di mst_role (DB my_waschen), bukan di mst_employee. */
-export async function getWaschenEmployees(employeeIds = null) {
+/** Karyawan aktif Waschen, Cleanox, dan IKM. Cabang dan bagian Waschen dari mst_role (DB my_waschen); Cleanox dan IKM tanpa cabang dan bagian. */
+export async function getAcademyEmployees(employeeIds = null) {
   const filter = employeeIds ? "AND e.employee_id IN (?)" : "";
+  const companies = ACADEMY_COMPANY_IDS;
   const [employees] = await safeQuery(
-    `SELECT e.employee_id, e.full_name, e.employee_code, e.position_id, p.position_name
+    `SELECT e.employee_id, e.full_name, e.employee_code, e.company_id, e.position_id, p.position_name
      FROM mst_employee e
      LEFT JOIN mst_position p ON p.position_id = e.position_id
-     WHERE e.company_id = ? AND e.is_deleted = 0 AND e.exit_date IS NULL ${filter}
+     WHERE e.company_id IN (?) AND e.is_deleted = 0 AND e.exit_date IS NULL ${filter}
      ORDER BY e.full_name`,
-    employeeIds ? [WASCHEN_COMPANY_ID, employeeIds] : [WASCHEN_COMPANY_ID]
+    employeeIds ? [companies, employeeIds] : [companies]
   );
   if (!employees.length) return [];
 
-  const [roles] = await safeMyWaschenQuery(
-    `SELECT employee_id, outlet_id, role FROM mst_role WHERE employee_id IN (?) ORDER BY is_leader DESC, outlet_id ASC`,
-    [employees.map((e) => e.employee_id)]
-  );
+  const waschenIds = employees.filter((e) => e.company_id === WASCHEN_COMPANY_ID).map((e) => e.employee_id);
+  const [roles] = waschenIds.length
+    ? await safeMyWaschenQuery(
+        `SELECT employee_id, outlet_id, role FROM mst_role WHERE employee_id IN (?) ORDER BY is_leader DESC, outlet_id ASC`,
+        [waschenIds]
+      )
+    : [[]];
   const roleByEmployee = new Map();
   for (const role of roles) if (!roleByEmployee.has(role.employee_id)) roleByEmployee.set(role.employee_id, role);
 
   return employees.map((e) => ({
     ...e,
+    unit: companyUnit(e.company_id),
     outlet_id: roleByEmployee.get(e.employee_id)?.outlet_id ?? null,
     role: roleByEmployee.get(e.employee_id)?.role ?? null,
   }));
 }
+
+export const academyOutletName = (employee, outletNameById) =>
+  employee.unit !== "Waschen" ? employee.unit : outletNameById.get(employee.outlet_id) ?? null;
 
 async function getOutletNames() {
   const [outlets] = await safeQuery(`SELECT id, name FROM ${mstOutlet()} ORDER BY name`);
@@ -154,7 +168,7 @@ export const getBatchOptions = async (_req, res) => {
       training.topics = await getTopicReadiness(safeAcademyQuery, training.id, training.version_id);
     }
 
-    const [positions] = await safeAcademyQuery(`SELECT id, name FROM mst_sm_position WHERE is_active = 1 ORDER BY sort_order, name`);
+    const [positions] = await safeAcademyQuery(`SELECT id, name, company_id FROM mst_sm_position WHERE is_active = 1 ORDER BY sort_order, name`);
     const [requests] = await safeQuery(
       `SELECT id, training_code, topic, scheduled_date FROM tr_training_management
        WHERE status = 'Scheduled' AND company_id = ? ORDER BY scheduled_date`,
@@ -169,7 +183,7 @@ export const getBatchOptions = async (_req, res) => {
       positions,
       requests,
       mentorOptions,
-      employees: await getWaschenEmployees(),
+      employees: await getAcademyEmployees(),
       outlets: await getOutletNames(),
     });
   } catch (err) {
@@ -191,7 +205,9 @@ export const getRequestPrefill = async (req, res) => {
     const [trainees] = await safeQuery(`SELECT employee_id FROM tr_training_trainees WHERE training_id = ?`, [request.id]);
     const [mentors] = await safeQuery(`SELECT employee_id FROM tr_training_mentors WHERE training_id = ?`, [request.id]);
     const [vendors] = await safeQuery(`SELECT vendor_name FROM tr_training_vendors WHERE training_id = ?`, [request.id]);
-    const active = trainees.length ? await getWaschenEmployees(trainees.map((t) => t.employee_id)) : [];
+    const active = trainees.length
+      ? (await getAcademyEmployees(trainees.map((t) => t.employee_id))).filter((e) => e.unit === "Waschen")
+      : [];
 
     res.json({
       request,
@@ -274,9 +290,10 @@ export const getBatchById = async (req, res) => {
 
     const employeeIds = [...new Set([...participants.map((p) => p.employee_id), ...mentors.map((m) => m.employee_id).filter(Boolean)])];
     const [employees] = employeeIds.length
-      ? await safeQuery(`SELECT employee_id, full_name FROM mst_employee WHERE employee_id IN (?)`, [employeeIds])
+      ? await safeQuery(`SELECT employee_id, full_name, company_id FROM mst_employee WHERE employee_id IN (?)`, [employeeIds])
       : [[]];
     const nameById = new Map(employees.map((e) => [e.employee_id, e.full_name]));
+    const companyById = new Map(employees.map((e) => [e.employee_id, e.company_id]));
     const outletById = new Map((await getOutletNames()).map((o) => [o.id, o.name]));
     const topicsByParticipant = groupBy(topics, "participant_id");
 
@@ -289,7 +306,7 @@ export const getBatchById = async (req, res) => {
         participants: participants.map((p) => ({
           ...p,
           full_name: nameById.get(p.employee_id) ?? "Karyawan tidak ditemukan",
-          outlet_name: outletById.get(p.outlet_id) ?? "-",
+          outlet_name: nonWaschenUnit(companyById.get(p.employee_id)) ?? outletById.get(p.outlet_id) ?? "-",
           topics: (topicsByParticipant.get(p.id) ?? []).map((t) => ({ id: t.topic_id, name: t.name })),
         })),
       },
@@ -328,8 +345,8 @@ async function prepareBatch(conn, body, trainingId, isEdit = false) {
   if (error) return { error };
 
   const participantIds = body.participants.map((p) => Number(p.employee_id));
-  const employees = await getWaschenEmployees(participantIds);
-  if (employees.length !== participantIds.length) return { error: "Ada peserta yang bukan karyawan Waschen aktif" };
+  const employees = await getAcademyEmployees(participantIds);
+  if (employees.length !== participantIds.length) return { error: "Ada peserta yang bukan karyawan Waschen, Cleanox, atau IKM aktif" };
 
   const mentorIds = body.mentors.filter((m) => m.employee_id).map((m) => Number(m.employee_id));
   if (mentorIds.length) {
@@ -427,6 +444,13 @@ export const createBatch = async (req, res) => {
     for (const participant of body.participants) {
       await insertParticipant(conn, batch.insertId, participant, prepared.employeeById.get(Number(participant.employee_id)), userId);
     }
+    // Video training dibekukan ke batch baru: batch yang sudah ada tidak punya baris ini, jadi tidak diwajibkan menonton.
+    await conn.query(
+      `INSERT INTO tr_batch_video (batch_id, video_id, sort_order)
+       SELECT ?, tv.video_id, tv.sort_order FROM mst_training_video tv
+       JOIN mst_library_video v ON v.id = tv.video_id AND v.is_active = 1 WHERE tv.training_id = ?`,
+      [batch.insertId, req.body.training_id]
+    );
 
     await conn.commit();
     res.status(201).json({ id: batch.insertId });

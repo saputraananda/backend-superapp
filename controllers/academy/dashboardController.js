@@ -2,7 +2,7 @@ import { safeAcademyQuery, safeQuery } from "../../db/pool.js";
 import { indicatorAverages } from "./utils/academyDashboard.js";
 import { averageScore } from "./utils/academyScoring.js";
 import { scorableDates } from "./utils/academyOjt.js";
-import { getWaschenEmployees } from "./batchController.js";
+import { academyOutletName, getAcademyEmployees } from "./batchController.js";
 
 import { mstOutlet } from "../../utils/outletSource.js";
 const MONTH = /^\d{4}-\d{2}$/;
@@ -16,13 +16,13 @@ async function getNames(employeeIds) {
   return new Map(rows.map((r) => [r.employee_id, r.full_name]));
 }
 
-/** Nama, cabang, dan bagian karyawan Waschen. Karyawan yang sudah keluar tidak ada di hasil, namanya "Karyawan tidak ditemukan". */
+/** Nama, cabang, dan bagian karyawan Waschen dan Cleanox. Karyawan yang sudah keluar tidak ada di hasil, namanya "Karyawan tidak ditemukan". */
 export async function employeeInfo(employeeIds) {
   const ids = [...new Set(employeeIds)];
   if (!ids.length) return new Map();
-  const [employees, [outlets]] = await Promise.all([getWaschenEmployees(ids), safeQuery(`SELECT id, name FROM ${mstOutlet()}`)]);
+  const [employees, [outlets]] = await Promise.all([getAcademyEmployees(ids), safeQuery(`SELECT id, name FROM ${mstOutlet()}`)]);
   const outletName = new Map(outlets.map((o) => [o.id, o.name]));
-  const info = new Map(employees.map((e) => [e.employee_id, { full_name: e.full_name, outlet_name: outletName.get(e.outlet_id) ?? null, role: e.role }]));
+  const info = new Map(employees.map((e) => [e.employee_id, { full_name: e.full_name, outlet_name: academyOutletName(e, outletName), role: e.role }]));
   return new Map(ids.map((id) => [id, info.get(id) ?? { full_name: NOT_FOUND, outlet_name: null, role: null }]));
 }
 

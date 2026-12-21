@@ -1,5 +1,5 @@
-// Rumus Alora Academy. Salinan yang sama ada di waschen-mobile/api/utils/academyScoring.js:
-// kalau rumus berubah, ubah keduanya bersamaan.
+// Rumus Alora Academy. Salinan yang sama ada di waschen-mobile/api/utils/ dan cleanox-app/api/mobile/academy/utils/:
+// kalau rumus berubah, ubah ketiganya bersamaan.
 
 // EPSILON supaya 2,75 tidak terbaca 2,7499999 lalu turun.
 const round = (value, digits) => {

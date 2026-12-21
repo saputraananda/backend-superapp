@@ -1,3 +1,4 @@
+// Tiga salinan: backend-superapp/controllers/academy/utils, waschen-mobile/api/utils, cleanox-app/api/mobile/academy/utils. Ubah bersamaan.
 // Rumus rapor karyawan di Waschen Mobile. Mengikuti rapor di superapp (tab Rapor, computeRapor): bintang = nilai dibulatkan
 // dibatasi 0–4, skill gap = nilai di bawah 3, skill terbaik = nilai 3 ke atas.
 import { addDays } from "./academyOjt.js";

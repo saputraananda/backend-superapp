@@ -4,6 +4,14 @@ import { requireAuth } from "../middleware/auth.js";
 import { uploadAcademyMaterial, uploadAcademyBatchPhoto } from "../middleware/upload.js";
 import { isHRDUser } from "../controllers/trainingController.js";
 import {
+  getLibraryVideos,
+  createLibraryVideo,
+  updateLibraryVideo,
+  deleteLibraryVideo,
+  getTrainingVideos,
+  setTrainingVideos,
+} from "../controllers/academy/libraryController.js";
+import {
   getMasters,
   createMaster,
   updateMaster,
@@ -15,6 +23,9 @@ import {
   updateTopic,
   getTopics,
   deleteTopic,
+  createTopicIndicator,
+  updateTopicIndicator,
+  deleteTopicIndicator,
   saveContent,
   uploadMaterial,
   deleteMaterial,
@@ -26,6 +37,8 @@ import {
   createPosition,
   updatePosition,
   saveStructure,
+  getPositionPeople,
+  setPositionMembers,
   getLoOptions,
   getLoAssignments,
   createLoAssignment,
@@ -55,7 +68,7 @@ import {
   createOjtCriterion,
   updateOjtCriterion,
   deleteOjtCriterion,
-  createOjtSubskill,
+  setOjtCriterionTopics,
   reorderOjtSubskills,
   updateOjtSubskill,
   getOjtById,
@@ -71,6 +84,9 @@ import {
   createSikapCriterion,
   updateSikapCriterion,
   deleteSikapCriterion,
+  createSikapIndicator,
+  updateSikapIndicator,
+  deleteSikapIndicator,
 } from "../controllers/academy/sikapMasterController.js";
 import {
   getOjtBatchOptions,
@@ -131,8 +147,17 @@ router.post("/trainings/:id/topics", createTopic);
 router.get("/topics", getTopics);
 router.put("/topics/:topicId", updateTopic);
 router.delete("/topics/:topicId", deleteTopic);
+router.post("/topics/:topicId/indicators", createTopicIndicator);
+router.put("/topic-indicators/:id", updateTopicIndicator);
+router.delete("/topic-indicators/:id", deleteTopicIndicator);
 router.post("/trainings/:id/materials", acceptMaterial, uploadMaterial);
 router.delete("/materials/:materialId", deleteMaterial);
+router.get("/library", getLibraryVideos);
+router.post("/library", createLibraryVideo);
+router.put("/library/:id", updateLibraryVideo);
+router.delete("/library/:id", deleteLibraryVideo);
+router.get("/trainings/:id/videos", getTrainingVideos);
+router.put("/trainings/:id/videos", setTrainingVideos);
 
 router.get("/skill/roles", getRoleOptions);
 router.get("/skill/positions", getPositions);
@@ -140,6 +165,8 @@ router.get("/skill/sources", getSkillSources);
 router.post("/skill/positions", createPosition);
 router.put("/skill/positions/:id", updatePosition);
 router.put("/skill/positions/:id/structure", saveStructure);
+router.get("/skill/positions/:id/people", getPositionPeople);
+router.put("/skill/positions/:id/members", setPositionMembers);
 
 router.get("/lo/options", getLoOptions);
 router.get("/lo", getLoAssignments);
@@ -168,7 +195,7 @@ router.post("/ojt/criteria", createOjtCriterion);
 router.get("/ojt/criteria/:id", getOjtCriterionById);
 router.put("/ojt/criteria/:id", updateOjtCriterion);
 router.delete("/ojt/criteria/:id", deleteOjtCriterion);
-router.post("/ojt/criteria/:id/subskills", createOjtSubskill);
+router.put("/ojt/criteria/:id/topics", setOjtCriterionTopics);
 router.put("/ojt/criteria/:id/subskills/order", reorderOjtSubskills);
 router.put("/ojt/subskills/:id", updateOjtSubskill);
 router.get("/ojt/:id", getOjtById);
@@ -182,6 +209,9 @@ router.get("/sikap-criteria", getSikapCriteria);
 router.post("/sikap-criteria", createSikapCriterion);
 router.put("/sikap-criteria/:id", updateSikapCriterion);
 router.delete("/sikap-criteria/:id", deleteSikapCriterion);
+router.post("/sikap-criteria/:id/indicators", createSikapIndicator);
+router.put("/sikap-indicators/:id", updateSikapIndicator);
+router.delete("/sikap-indicators/:id", deleteSikapIndicator);
 
 router.get("/ojt-batches", getOjtBatches);
 router.get("/ojt-batches/options", getOjtBatchOptions);
