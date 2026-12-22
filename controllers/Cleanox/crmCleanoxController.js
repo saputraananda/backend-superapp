@@ -1,7 +1,7 @@
 import { safeCleanoxQuery } from "../../db/pool.js";
 import { normalizePhoneNumber } from "./utils/normalizePhoneNumber.js";
 import { findCleanoxModuleUser } from "./utils/cleanoxModuleAccess.js";
-
+// fix bug commit
 // Nilai pilihan mengikuti komentar kolom tr_customer_leads (tabel milik chatbot Minox).
 export const LEAD_STATUSES = ["Leads", "MQL"];
 export const PLACE_TYPES = ["Rumah", "Apartemen", "Kantor/Usaha"];
@@ -20,7 +20,7 @@ async function requireCrmUser(req, res) {
 	return { id: req.session.userId, name: user.name };
 }
 
-class PayloadError extends Error {}
+class PayloadError extends Error { }
 
 function toNullableText(value, maxLength, label) {
 	const text = String(value ?? "").trim();
