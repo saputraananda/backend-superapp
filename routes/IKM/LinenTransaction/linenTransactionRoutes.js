@@ -14,6 +14,10 @@ import {
   getRekapCuciLinen,
   getRekapKgLinen,
   getRekapSewaLinen,
+  getKurangKirimDeliveries,
+  getKurangKirimDeliveryById,
+  getKurangKirimPending,
+  getKurangKirimPendingDetail,
 } from "../../../controllers/IKM/LinenTransaction/linenTransactionController.js";
 
 const router = express.Router();
@@ -32,6 +36,10 @@ router.get("/hospitals", getHospitals);
 router.get("/hospitals/:hospitalId/rooms", getHospitalRooms);
 router.get("/hospitals/:hospitalId/linens", getHospitalLinens);
 router.get("/employees", getEmployees);
+router.get("/kurang-kirim/deliveries", getKurangKirimDeliveries);
+router.get("/kurang-kirim/deliveries/:deliveryId", getKurangKirimDeliveryById);
+router.get("/kurang-kirim/pending", getKurangKirimPending);
+router.get("/kurang-kirim/pending/:id", getKurangKirimPendingDetail);
 router.get("/:id", getLinenTransactionById);
 router.post("/", createLinenTransaction);
 router.put("/:id", updateLinenTransaction);

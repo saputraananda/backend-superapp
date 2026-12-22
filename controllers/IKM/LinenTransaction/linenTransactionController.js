@@ -348,9 +348,12 @@ export const getLinenTransactionById = async (req, res) => {
               kd.recipient_name, kd.hospital_staff, kd.valet_id, kd.signature_valet, kd.signature_hospital,
               kd.notes, kd.created_at,
               tr.pickup_date AS original_pickup_date,
-              tr.form_number AS original_form_number
+              tr.form_number AS original_form_number,
+              tr.total_kg_valet, tr.is_express, h.kg_agreement,
+              CASE WHEN tr.total_kg_valet IS NULL THEN NULL ELSE tr.total_kg_valet + COALESCE(h.kg_agreement, 0) END AS kg_total
        FROM tr_kurang_kirim_delivery kd
        LEFT JOIN tr_linen_transaction tr ON tr.id = kd.transaction_id
+       LEFT JOIN mst_hospital h ON h.id = tr.hospital_id
        WHERE kd.transaction_id = ?
        ORDER BY kd.delivery_date DESC, kd.id DESC`,
       [id]
@@ -374,14 +377,7 @@ export const getLinenTransactionById = async (req, res) => {
       const deliveryIds = deliveries.map(d => d.id);
       const phDeliveries = deliveryIds.map(() => "?").join(",");
       const [allDeliveryDetails] = await safeIKMQuery(
-        `SELECT kdd.id, kdd.delivery_id, kdd.hospital_linen_id, kdd.qty_delivered, kdd.grammage, kdd.total_weight, kdd.notes,
-                hl.hospital_linen_name, l.linen_name, sz.size_name, cl.color_name, mt.material_name
-         FROM tr_kurang_kirim_delivery_detail kdd
-         LEFT JOIN mst_hospital_linen hl ON hl.id = kdd.hospital_linen_id
-         LEFT JOIN mst_linen l ON l.id = hl.linen_id
-         LEFT JOIN mst_size sz ON l.size_id = sz.id
-         LEFT JOIN mst_color cl ON l.color_id = cl.id
-         LEFT JOIN mst_material mt ON l.material_id = mt.id
+        `${KK_DETAIL_SQL}
          WHERE kdd.delivery_id IN (${phDeliveries})
          ORDER BY kdd.id ASC`,
         deliveryIds
@@ -1151,5 +1147,239 @@ export const proxySignature = async (req, res) => {
     if (!res.headersSent) {
       res.status(500).json({ success: false, message: err.message });
     }
+  }
+};
+
+// ─── Kurang Kirim Linen: daftar Surat Jalan (semua RS) ───────────────────────
+const KK_DETAIL_SQL = `
+  SELECT kdd.id, kdd.delivery_id, kdd.hospital_linen_id, kdd.room_id, r.room_name,
+         kdd.qty_delivered, kdd.grammage, kdd.total_weight, kdd.notes,
+         hl.hospital_linen_name, l.linen_name, sz.size_name, cl.color_name, mt.material_name
+    FROM tr_kurang_kirim_delivery_detail kdd
+    LEFT JOIN mst_hospital_linen hl ON hl.id = kdd.hospital_linen_id
+    LEFT JOIN mst_linen l ON l.id = hl.linen_id
+    LEFT JOIN mst_size sz ON l.size_id = sz.id
+    LEFT JOIN mst_color cl ON l.color_id = cl.id
+    LEFT JOIN mst_material mt ON l.material_id = mt.id
+    LEFT JOIN mst_rooms_rs r ON r.id = kdd.room_id`;
+
+const valetNameMap = async (ids) => {
+  const uniq = [...new Set(ids.filter(Boolean))];
+  if (!uniq.length) return new Map();
+  const [rows] = await safeQuery(
+    `SELECT employee_id, full_name FROM mst_employee WHERE employee_id IN (${uniq.map(() => "?").join(",")})`, uniq);
+  return new Map(rows.map((v) => [v.employee_id, v.full_name]));
+};
+
+export const getKurangKirimDeliveries = async (req, res) => {
+  try {
+    const { hospital_id, startDate, endDate, search, page, limit } = req.query;
+    const pg = toPositiveInt(page) ?? 1;
+    const lm = Math.min(toPositiveInt(limit) ?? 25, 100);
+    const offset = (pg - 1) * lm;
+
+    const where = [];
+    const params = [];
+    if (hospital_id) { where.push("tr.hospital_id = ?"); params.push(Number(hospital_id)); }
+    if (startDate) { where.push("kd.delivery_date >= ?"); params.push(startDate + " 00:00:00"); }
+    if (endDate) { where.push("kd.delivery_date <= ?"); params.push(endDate + " 23:59:59"); }
+    if (search?.trim()) {
+      const like = `%${search.trim()}%`;
+      where.push("(kd.surat_jalan_number LIKE ? OR tr.form_number LIKE ? OR h.hospital_name LIKE ? OR kd.recipient_name LIKE ? OR kd.hospital_staff LIKE ? OR kd.vehicle_number LIKE ?)");
+      params.push(like, like, like, like, like, like);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    const fromSql = `
+      FROM tr_kurang_kirim_delivery kd
+      INNER JOIN tr_linen_transaction tr ON tr.id = kd.transaction_id
+      LEFT JOIN mst_hospital h ON h.id = tr.hospital_id
+      LEFT JOIN (
+        SELECT delivery_id, COALESCE(SUM(qty_delivered), 0) AS total_pcs, COUNT(*) AS item_count
+          FROM tr_kurang_kirim_delivery_detail GROUP BY delivery_id
+      ) agg ON agg.delivery_id = kd.id
+      ${whereSql}`;
+
+    const [[summary]] = await safeIKMQuery(
+      `SELECT COUNT(*) AS total, COALESCE(SUM(agg.total_pcs), 0) AS total_pcs, COUNT(DISTINCT tr.hospital_id) AS total_hospital ${fromSql}`, params);
+
+    const [rows] = await safeIKMQuery(
+      `SELECT kd.id, kd.transaction_id, kd.surat_jalan_number, kd.delivery_date, kd.vehicle_number,
+              kd.recipient_name, kd.hospital_staff, kd.valet_id, kd.signature_valet, kd.signature_hospital,
+              kd.notes, kd.created_at,
+              tr.form_number AS original_form_number, tr.pickup_date AS original_pickup_date,
+              tr.hospital_id, h.hospital_name,
+              COALESCE(agg.total_pcs, 0) AS total_pcs, COALESCE(agg.item_count, 0) AS item_count
+       ${fromSql}
+       ORDER BY kd.delivery_date DESC, kd.id DESC
+       LIMIT ? OFFSET ?`, [...params, lm, offset]);
+
+    const vm = await valetNameMap(rows.map((r) => r.valet_id));
+    res.json({
+      success: true,
+      data: rows.map((r) => ({ ...r, valet_name: vm.get(r.valet_id) || "-" })),
+      summary: {
+        total: Number(summary.total) || 0,
+        total_pcs: Number(summary.total_pcs) || 0,
+        total_hospital: Number(summary.total_hospital) || 0,
+      },
+      pagination: { page: pg, limit: lm, total: Number(summary.total) || 0, totalPages: Math.ceil((Number(summary.total) || 0) / lm) },
+    });
+  } catch (err) {
+    console.error("getKurangKirimDeliveries error:", err);
+    res.status(500).json({ success: false, message: "Gagal memuat surat jalan kurang kirim" });
+  }
+};
+
+export const getKurangKirimDeliveryById = async (req, res) => {
+  try {
+    const id = toPositiveInt(req.params.deliveryId);
+    if (!id) return res.status(400).json({ success: false, message: "ID surat jalan tidak valid" });
+    const [[delivery]] = await safeIKMQuery(
+      `SELECT kd.*, tr.form_number AS original_form_number, tr.pickup_date AS original_pickup_date,
+              tr.hospital_id, h.hospital_name,
+              tr.total_kg_valet, tr.is_express, h.kg_agreement,
+              CASE WHEN tr.total_kg_valet IS NULL THEN NULL ELSE tr.total_kg_valet + COALESCE(h.kg_agreement, 0) END AS kg_total
+         FROM tr_kurang_kirim_delivery kd
+         INNER JOIN tr_linen_transaction tr ON tr.id = kd.transaction_id
+         LEFT JOIN mst_hospital h ON h.id = tr.hospital_id
+        WHERE kd.id = ?`, [id]);
+    if (!delivery) return res.status(404).json({ success: false, message: "Surat jalan tidak ditemukan" });
+    const [details] = await safeIKMQuery(`${KK_DETAIL_SQL} WHERE kdd.delivery_id = ? ORDER BY r.room_name, kdd.id`, [id]);
+    const vm = await valetNameMap([delivery.valet_id]);
+    res.json({ success: true, data: { ...delivery, valet_name: vm.get(delivery.valet_id) || "-", details } });
+  } catch (err) {
+    console.error("getKurangKirimDeliveryById error:", err);
+    res.status(500).json({ success: false, message: "Gagal memuat detail surat jalan" });
+  }
+};
+
+// ─── Sisa Kurang Kirim (form SELESAI yang masih ada linen belum dikirim) ─────
+const draftMapFor = async (txIds) => {
+  if (!txIds.length) return new Map();
+  try {
+    const [rows] = await safeIKMQuery(
+      `SELECT transaction_id, DATE_FORMAT(saved_at, '%Y-%m-%d %H:%i:%s') AS saved_at, saved_by_name
+         FROM tr_kurang_kirim_draft WHERE transaction_id IN (${txIds.map(() => "?").join(",")})`, txIds);
+    return new Map(rows.map((r) => [r.transaction_id, r]));
+  } catch {
+    return new Map(); // tabel draft dibuat oleh LMS saat start
+  }
+};
+
+export const getKurangKirimPending = async (req, res) => {
+  try {
+    const { hospital_id, startDate, endDate, search, page, limit } = req.query;
+    const pg = toPositiveInt(page) ?? 1;
+    const lm = Math.min(toPositiveInt(limit) ?? 25, 100);
+    const offset = (pg - 1) * lm;
+
+    const where = ["t.status = 'SELESAI'"];
+    const params = [];
+    if (hospital_id) { where.push("t.hospital_id = ?"); params.push(Number(hospital_id)); }
+    if (startDate) { where.push("t.pickup_date >= ?"); params.push(startDate + " 00:00:00"); }
+    if (endDate) { where.push("t.pickup_date <= ?"); params.push(endDate + " 23:59:59"); }
+    if (search?.trim()) {
+      const like = `%${search.trim()}%`;
+      where.push("(t.form_number LIKE ? OR h.hospital_name LIKE ?)");
+      params.push(like, like);
+    }
+    const fromSql = `
+      FROM tr_linen_transaction t
+      INNER JOIN mst_hospital h ON h.id = t.hospital_id
+      INNER JOIN (
+        SELECT transaction_id, COUNT(*) AS shortage_items_count,
+               SUM(qty_kotor - COALESCE(qty_bersih, 0)) AS total_shortage_qty
+          FROM tr_linen_transaction_detail
+         WHERE qty_kotor > COALESCE(qty_bersih, 0) AND is_commercial = 0
+         GROUP BY transaction_id
+      ) s ON s.transaction_id = t.id
+      WHERE ${where.join(" AND ")}`;
+
+    const [[summary]] = await safeIKMQuery(
+      `SELECT COUNT(*) AS total, COALESCE(SUM(s.total_shortage_qty), 0) AS total_pcs, COUNT(DISTINCT t.hospital_id) AS total_hospital ${fromSql}`, params);
+    const [rows] = await safeIKMQuery(
+      `SELECT t.id, t.form_number, t.pickup_date, t.delivery_date, t.hospital_id, h.hospital_name,
+              t.user_pickup, t.total_kg_valet, t.is_express,
+              s.shortage_items_count, s.total_shortage_qty
+       ${fromSql}
+       ORDER BY t.pickup_date DESC, t.id DESC
+       LIMIT ? OFFSET ?`, [...params, lm, offset]);
+
+    const vm = await valetNameMap(rows.map((r) => r.user_pickup));
+    const dm = await draftMapFor(rows.map((r) => r.id));
+    res.json({
+      success: true,
+      data: rows.map((r) => ({
+        ...r,
+        user_pickup_name: vm.get(r.user_pickup) || "-",
+        shortage_items_count: Number(r.shortage_items_count) || 0,
+        total_shortage_qty: Number(r.total_shortage_qty) || 0,
+        draft_saved_at: dm.get(r.id)?.saved_at || null,
+        draft_saved_by: dm.get(r.id)?.saved_by_name || null,
+      })),
+      summary: {
+        total: Number(summary.total) || 0,
+        total_pcs: Number(summary.total_pcs) || 0,
+        total_hospital: Number(summary.total_hospital) || 0,
+      },
+      pagination: { page: pg, limit: lm, total: Number(summary.total) || 0, totalPages: Math.ceil((Number(summary.total) || 0) / lm) },
+    });
+  } catch (err) {
+    console.error("getKurangKirimPending error:", err);
+    res.status(500).json({ success: false, message: "Gagal memuat sisa kurang kirim" });
+  }
+};
+
+export const getKurangKirimPendingDetail = async (req, res) => {
+  try {
+    const id = toPositiveInt(req.params.id);
+    if (!id) return res.status(400).json({ success: false, message: "ID transaksi tidak valid" });
+    const [[tx]] = await safeIKMQuery(
+      `SELECT t.id, t.form_number, t.pickup_date, t.delivery_date, t.status, t.hospital_id, h.hospital_name,
+              t.user_pickup, t.user_delivery, t.total_kg_valet, t.is_express
+         FROM tr_linen_transaction t
+         INNER JOIN mst_hospital h ON h.id = t.hospital_id
+        WHERE t.id = ?`, [id]);
+    if (!tx) return res.status(404).json({ success: false, message: "Transaksi tidak ditemukan" });
+    const [details] = await safeIKMQuery(
+      `SELECT td.id, td.hospital_linen_id, td.room_id, r.room_name, td.qty_kotor, td.qty_bersih,
+              hl.hospital_linen_name, l.linen_name, sz.size_name, cl.color_name, mt.material_name,
+              COALESCE((
+                SELECT SUM(dd.qty_delivered)
+                  FROM tr_kurang_kirim_delivery_detail dd
+                  INNER JOIN tr_kurang_kirim_delivery d ON dd.delivery_id = d.id
+                 WHERE d.transaction_id = td.transaction_id
+                   AND dd.hospital_linen_id = td.hospital_linen_id
+                   AND COALESCE(dd.room_id, 0) = COALESCE(td.room_id, 0)
+              ), 0) AS qty_delivered_so_far
+         FROM tr_linen_transaction_detail td
+         INNER JOIN mst_hospital_linen hl ON hl.id = td.hospital_linen_id
+         INNER JOIN mst_linen l ON l.id = hl.linen_id
+         LEFT JOIN mst_size sz ON l.size_id = sz.id
+         LEFT JOIN mst_color cl ON l.color_id = cl.id
+         LEFT JOIN mst_material mt ON l.material_id = mt.id
+         LEFT JOIN mst_rooms_rs r ON r.id = td.room_id
+        WHERE td.transaction_id = ? AND td.qty_kotor > COALESCE(td.qty_bersih, 0) AND td.is_commercial = 0
+        ORDER BY r.room_name, l.linen_name`, [id]);
+    const vm = await valetNameMap([tx.user_pickup, tx.user_delivery]);
+    const dm = await draftMapFor([id]);
+    res.json({
+      success: true,
+      data: {
+        ...tx,
+        user_pickup_name: vm.get(tx.user_pickup) || "-",
+        user_delivery_name: tx.user_delivery ? vm.get(tx.user_delivery) || "-" : null,
+        draft_saved_at: dm.get(id)?.saved_at || null,
+        draft_saved_by: dm.get(id)?.saved_by_name || null,
+        details: details.map((d) => {
+          const remaining = Math.max(0, Number(d.qty_kotor) - Number(d.qty_bersih || 0));
+          const sent = Number(d.qty_delivered_so_far) || 0;
+          return { ...d, qty_delivered_so_far: sent, initial_shortage: remaining + sent, remaining_shortage: remaining };
+        }),
+      },
+    });
+  } catch (err) {
+    console.error("getKurangKirimPendingDetail error:", err);
+    res.status(500).json({ success: false, message: "Gagal memuat rincian kurang kirim" });
   }
 };
