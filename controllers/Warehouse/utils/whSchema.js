@@ -254,6 +254,14 @@ async function ensureWarehouseSchema() {
         );
     }
 
+    // Distribusi ke unit bisnis lain (IKM / Cleanox): outlet_id = 0, langsung Diterima
+    if (!(await hasColumn(safeMyWaschenQuery, "tr_outlet_incoming", "dest_unit"))) {
+        await safeMyWaschenQuery(
+            `ALTER TABLE \`tr_outlet_incoming\`
+             ADD COLUMN \`dest_unit\` varchar(20) NOT NULL DEFAULT 'waschen' COMMENT 'waschen | ikm | cleanox' AFTER \`outlet_id\``
+        );
+    }
+
     if (!(await hasColumn(safeMyWaschenQuery, "tr_stock_count", "photo_url"))) {
         await safeMyWaschenQuery(
             `ALTER TABLE \`tr_stock_count\` ADD COLUMN \`photo_url\` varchar(500) NULL AFTER \`notes\``

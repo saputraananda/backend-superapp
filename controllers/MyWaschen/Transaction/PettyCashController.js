@@ -47,6 +47,8 @@ function mapPettyCashRow(row, empMap = {}) {
     cashierName: row.cashier_employee_id ? empMap[row.cashier_employee_id] || null : null,
     type: row.type,
     category: row.category,
+    // Item turunan kategori (WMS) — dipilih admin saat ACC, bukan di POS
+    itemId: row.item_id != null ? Number(row.item_id) : null,
     isPettyCash: parseIsPettyCash(row.is_petty_cash, 1) === 1,
     amount: num(row.amount),
     // Uang Keluar: qty × harga satuan = amount (data lama / Uang Masuk: qty 1)
@@ -75,6 +77,25 @@ const PETTY_SELECT = `
   FROM tr_petty_cash p
   LEFT JOIN mst_outlet o ON o.id = p.outlet_id
 `;
+
+/**
+ * Item turunan aktif milik kategori petty cash (dicari dari label / nama kategori).
+ * Tabel belum ada → [] (kategori dianggap tanpa item).
+ */
+async function categoryItemIds(categoryLabel) {
+  try {
+    const [rows] = await safeMyWaschenQuery(
+      `SELECT ci.item_id FROM mst_petty_cash_category c
+       JOIN mst_petty_cash_category_item ci ON ci.category_id = c.id AND ci.is_active = 1
+       WHERE c.label = ? OR c.name = ?`,
+      [categoryLabel, categoryLabel]
+    );
+    return [...new Set(rows.map((r) => Number(r.item_id)))];
+  } catch (err) {
+    if (err?.code === "ER_NO_SUCH_TABLE") return [];
+    throw err;
+  }
+}
 
 async function attachEmployeeNames(rows) {
   const ids = [
@@ -365,6 +386,19 @@ export const updatePettyCash = async (req, res) => {
       return res.status(404).json({ success: false, message: "Outlet tidak ditemukan" });
     }
 
+    // Item turunan: hanya Uang Keluar dari kategori yang punya item; selain itu dikosongkan.
+    let itemId = row.item_id != null ? Number(row.item_id) : null;
+    if (type === "Keluar") {
+      const allowed = await categoryItemIds(category);
+      if (req.body?.itemId !== undefined) itemId = Number(req.body.itemId) || null;
+      if (!allowed.length) itemId = null;
+      else if (itemId && !allowed.includes(itemId)) {
+        return res.status(400).json({ success: false, message: "Item tidak termasuk kategori ini" });
+      }
+    } else {
+      itemId = null;
+    }
+
     await safeMyWaschenQuery(
       `UPDATE tr_petty_cash
        SET outlet_id = ?,
@@ -375,9 +409,10 @@ export const updatePettyCash = async (req, res) => {
            qty = ?,
            unit_price = ?,
            description = ?,
+           item_id = ?,
            updated_at = NOW()
        WHERE id = ?`,
-      [outletId, type, category, isPettyCash, amount, qty, unitPrice, description, id]
+      [outletId, type, category, isPettyCash, amount, qty, unitPrice, description, itemId, id]
     );
 
     notifyPosPettyCashUpdated({ id, outletId });
@@ -406,6 +441,10 @@ export const approvePettyCash = async (req, res) => {
     const row = rows[0];
     if (row.status !== "Pengajuan") {
       return res.status(400).json({ success: false, message: `Status sudah ${row.status}, tidak bisa disetujui` });
+    }
+    // Kategori ber-item turunan: admin wajib memilih item barang sebelum ACC
+    if (row.type === "Keluar" && !row.item_id && (await categoryItemIds(row.category)).length) {
+      return res.status(400).json({ success: false, message: "Pilih item barang yang dibeli sebelum menyetujui" });
     }
 
     await safeMyWaschenQuery(

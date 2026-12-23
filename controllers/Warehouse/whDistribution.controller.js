@@ -11,6 +11,14 @@ import { nowWIB } from "../../utils/timeWIB.js";
 import { whSchemaReady, getWarehouseAloraId, COMPANY } from "./utils/whSchema.js";
 import { getItemMap } from "./utils/whItems.js";
 import { notifyStockChanged } from "./utils/notifyStock.js";
+import { applyWhMovement } from "./utils/whStock.js";
+
+// Tujuan selain outlet Waschen. Unit ini belum punya modul stok, jadi kiriman
+// langsung tercatat Diterima dan stok Warehouse langsung berkurang (OUT).
+export const DEST_UNITS = {
+    ikm: "PT Intersolusi Karya Mandiri",
+    cleanox: "PT Cleanox Alora Indonesia",
+};
 
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const employeeIdOf = (req) => req.session?.employeeId ?? req.session?.employee_id ?? null;
@@ -58,8 +66,9 @@ export const listDistributions = async (req, res) => {
         if (status) { where.push("oi.status = ?"); params.push(status); }
         if (outletId) { where.push("oi.outlet_id = ?"); params.push(outletId); }
         if (search) {
-            where.push("(LOWER(t.transfer_no) LIKE ? OR LOWER(i.name) LIKE ? OR LOWER(o.full_name) LIKE ?)");
-            params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+            const unitHits = Object.entries(DEST_UNITS).filter(([, n]) => n.toLowerCase().includes(search)).map(([k]) => k);
+            where.push(`(LOWER(t.transfer_no) LIKE ? OR LOWER(i.name) LIKE ? OR LOWER(o.full_name) LIKE ?${unitHits.length ? " OR oi.dest_unit IN (?)" : ""})`);
+            params.push(`%${search}%`, `%${search}%`, `%${search}%`, ...(unitHits.length ? [unitHits] : []));
         }
         const fromSql = `
             FROM tr_outlet_incoming oi
@@ -76,7 +85,9 @@ export const listDistributions = async (req, res) => {
                     oi.cancelled_by, oi.cancelled_at, oi.cancel_reason,
                     t.id AS transfer_id, t.transfer_no, t.notes AS transfer_notes, t.created_by, t.created_at,
                     i.name AS item_name, COALESCE(u.symbol, u.name) AS unit,
-                    COALESCE(NULLIF(o.name, ''), o.full_name) AS outlet_name
+                    oi.dest_unit,
+                    CASE oi.dest_unit WHEN 'ikm' THEN '${DEST_UNITS.ikm}' WHEN 'cleanox' THEN '${DEST_UNITS.cleanox}'
+                         ELSE COALESCE(NULLIF(o.name, ''), o.full_name) END AS outlet_name
              ${fromSql}
              ORDER BY (oi.status = 'Dikirim') DESC, t.created_at DESC, t.id DESC, o.full_name, i.name
              LIMIT ? OFFSET ?`,
@@ -120,28 +131,31 @@ export const createDistribution = async (req, res) => {
     const merged = new Map();
     for (const l of rawLines) {
         const itemId = Number(l?.item_id);
-        const outletId = Number(l?.outlet_id);
+        const destUnit = DEST_UNITS[l?.dest_unit] ? l.dest_unit : "waschen";
+        const outletId = destUnit === "waschen" ? Number(l?.outlet_id) : 0;
         const qty = r2(String(l?.qty ?? "").replace(",", "."));
-        if (!itemId || !outletId) return res.status(400).json({ success: false, message: "Item dan outlet wajib dipilih" });
+        if (!itemId || (destUnit === "waschen" && !outletId)) {
+            return res.status(400).json({ success: false, message: "Item dan tujuan wajib dipilih" });
+        }
         if (!(qty > 0)) continue;
-        const key = `${itemId}:${outletId}`;
-        merged.set(key, { itemId, outletId, qty: r2((merged.get(key)?.qty || 0) + qty) });
+        const key = `${itemId}:${destUnit}:${outletId}`;
+        merged.set(key, { itemId, destUnit, outletId, qty: r2((merged.get(key)?.qty || 0) + qty) });
     }
     const lines = [...merged.values()];
-    if (!lines.length) return res.status(400).json({ success: false, message: "Isi qty minimal 1 outlet" });
+    if (!lines.length) return res.status(400).json({ success: false, message: "Isi qty minimal 1 tujuan" });
 
     const conn = await myWaschenPool.getConnection();
     try {
         await whSchemaReady;
         const whId = await getWarehouseAloraId();
         const itemIds = [...new Set(lines.map((l) => l.itemId))];
-        const outletIds = [...new Set(lines.map((l) => l.outletId))];
+        const outletIds = [...new Set(lines.filter((l) => l.destUnit === "waschen").map((l) => l.outletId))];
         const items = await getItemMap(COMPANY.WASCHEN, itemIds);
         const missing = itemIds.find((id) => !items.has(id));
         if (missing) return res.status(404).json({ success: false, message: `Item #${missing} tidak ditemukan` });
-        const [outlets] = await safeMyWaschenQuery(
+        const [outlets] = outletIds.length ? await safeMyWaschenQuery(
             `SELECT id, full_name FROM mst_outlet WHERE id IN (?) AND is_active = 1`, [outletIds]
-        );
+        ) : [[]];
         if (outlets.length !== outletIds.length) {
             return res.status(400).json({ success: false, message: "Ada outlet yang tidak aktif / tidak ditemukan" });
         }
@@ -193,18 +207,39 @@ export const createDistribution = async (req, res) => {
         await conn.query(`UPDATE tr_wh_transfer SET transfer_no = ? WHERE id = ?`, [transferNo, hdr.insertId]);
 
         for (const l of lines) {
+            const price = priceMap.get(l.itemId) ?? null;
+            if (l.destUnit === "waschen") {
+                await conn.query(
+                    `INSERT INTO tr_outlet_incoming
+                        (outlet_id, dest_unit, item_id, source, source_id, warehouse_id, qty_expected, unit_price, status, created_at)
+                     VALUES (?, 'waschen', ?, 'transfer', ?, ?, ?, ?, 'Dikirim', ?)`,
+                    [l.outletId, l.itemId, hdr.insertId, whId, l.qty, price, at]
+                );
+                continue;
+            }
+            // Unit bisnis lain: langsung Diterima + stok Warehouse langsung keluar
             await conn.query(
                 `INSERT INTO tr_outlet_incoming
-                    (outlet_id, item_id, source, source_id, warehouse_id, qty_expected, unit_price, status, created_at)
-                 VALUES (?, ?, 'transfer', ?, ?, ?, ?, 'Dikirim', ?)`,
-                [l.outletId, l.itemId, hdr.insertId, whId, l.qty, priceMap.get(l.itemId) ?? null, at]
+                    (outlet_id, dest_unit, item_id, source, source_id, warehouse_id, qty_expected, qty_received,
+                     unit_price, status, received_by, received_at, created_at)
+                 VALUES (0, ?, ?, 'transfer', ?, ?, ?, ?, ?, 'Diterima', ?, ?, ?)`,
+                [l.destUnit, l.itemId, hdr.insertId, whId, l.qty, l.qty, price, employeeId, at, at]
             );
+            await applyWhMovement(conn, {
+                warehouseId: whId, itemId: l.itemId, movement: "OUT", qty: l.qty, unitPrice: price,
+                referenceType: "transfer", referenceId: hdr.insertId, employeeId,
+                notes: `Distribusi ${transferNo} ke ${DEST_UNITS[l.destUnit]}`, at,
+            });
         }
         await conn.commit();
-        notifyStockChanged(outletIds, "incoming");
+        if (outletIds.length) notifyStockChanged(outletIds, "incoming");
+        const toOutlet = lines.filter((l) => l.destUnit === "waschen").length;
+        const toUnit = lines.length - toOutlet;
         res.status(201).json({
             success: true,
-            message: `Distribusi ${transferNo} dibuat — ${lines.length} kiriman menunggu diterima outlet`,
+            message: `Distribusi ${transferNo} dibuat`
+                + (toOutlet ? ` — ${toOutlet} kiriman menunggu diterima outlet` : "")
+                + (toUnit ? `${toOutlet ? "," : " —"} ${toUnit} kiriman ke unit bisnis lain langsung keluar dari Warehouse` : ""),
             data: { id: hdr.insertId, transfer_no: transferNo },
         });
     } catch (err) {
