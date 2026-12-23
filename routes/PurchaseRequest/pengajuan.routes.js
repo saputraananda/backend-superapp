@@ -13,7 +13,7 @@ import {
     approveGA, rejectGA, getPOData,
     approveFinance, rejectFinance,
     processPayment, rejectPayment, completePR,
-    updatePaymentInfo, getOutletQty,
+    updatePaymentInfo, getOutletQty, getPaymentClassificationItems,
 } from "../../controllers/PurchaseRequest/pengajuan.controller.js";
 
 const router = Router();
@@ -27,6 +27,7 @@ router.get("/departments", requireAuth, getDepartments);
 router.get("/periods",         requireAuth, getPeriods);
 router.get("/classifications", requireAuth, getClassifications);
 router.post("/classifications", requireAuth, createClassification);
+router.get("/classification-items", requireAuth, getPaymentClassificationItems); // item turunan (WMS) untuk form bayar
 router.get("/employee-options", requireAuth, getEmployeeOptions);
 
 // ── Dashboard & list ──

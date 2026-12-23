@@ -76,6 +76,8 @@ import { fileURLToPath } from "url";
 import { pool } from "../../db/pool.js";
 
 import { mstOutlet } from "../../utils/outletSource.js";
+import { listAllVendors, getVendor, normalizeVendorSource } from "./utils/vendorSources.js";
+import { parsePrItemsInput, syncPrItems, getPrItems, formatPrItemsLabel, getClassificationItemOptions } from "../Warehouse/utils/prItems.js";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
 
@@ -722,9 +724,8 @@ export const getOutlets = async (_req, res) => {
 
 export const getVendors = async (_req, res) => {
     try {
-        const data = await safeQuery(
-            `SELECT id AS vendor_id, nama_vendor, kategori FROM mst_vendor WHERE status = 'AKTIF' ORDER BY nama_vendor`
-        );
+        // Vendor dari semua unit bisnis (Alora, Waschen, IKM, Cleanox) — key = "<source>:<id>"
+        const data = await listAllVendors();
         res.json({ data });
     } catch (err) {
         console.error("[getVendors]", err);
@@ -1659,6 +1660,7 @@ export const getDetail = async (req, res) => {
         const classifications = await getClassificationsOfPr(id);
         const scope = await getScopesOfPr(id);
         const allocations = await getAllocationsOfPr(id);
+        const items = await getPrItems(id);
 
         res.json({
             data: {
@@ -1668,6 +1670,7 @@ export const getDetail = async (req, res) => {
                 companies: scope.companies,
                 outlets: scope.outlets,
                 allocations,
+                items,
             },
             attachments,
             logs,
@@ -1805,6 +1808,7 @@ export const createPR = async (req, res) => {
         const linkUrl   = reqLinkUrl;
         const linkTitle = reqLinkTitle;
         let vendorMode  = linkUrl ? "link" : null;
+        let vendorSource = null;
         let vendorName  = null;
         let vendorId    = null;
         const isGAUser  = isGA(me.position_name);
@@ -1841,10 +1845,10 @@ export const createPR = async (req, res) => {
                 vendorMode = gaVendorMode;
                 if (gaVendorMode === "vendor") {
                     vendorId   = req.body.vendor_id ? Number(req.body.vendor_id) : null;
+                    vendorSource = vendorId ? normalizeVendorSource(req.body.vendor_source) : null;
                     vendorName = req.body.vendor ? titleCase(sanitize(req.body.vendor)) : null;
                     if (vendorId && !vendorName) {
-                        const vRows = await safeQuery(`SELECT nama_vendor FROM mst_vendor WHERE id = ?`, [vendorId]);
-                        vendorName = vRows.length ? vRows[0].nama_vendor : null;
+                        vendorName = (await getVendor(vendorSource, vendorId))?.nama_vendor || null;
                     }
                     if (!vendorName && !vendorId) {
                         return res.status(400).json({ message: "Nama vendor wajib diisi atau pilih dari daftar" });
@@ -1881,10 +1885,10 @@ export const createPR = async (req, res) => {
                     vendorMode = finVendorMode;
                     if (finVendorMode === "vendor") {
                         vendorId   = req.body.vendor_id ? Number(req.body.vendor_id) : null;
+                    vendorSource = vendorId ? normalizeVendorSource(req.body.vendor_source) : null;
                         vendorName = req.body.vendor ? titleCase(sanitize(req.body.vendor)) : null;
                         if (vendorId && !vendorName) {
-                            const vRows = await safeQuery(`SELECT nama_vendor FROM mst_vendor WHERE id = ?`, [vendorId]);
-                            vendorName = vRows.length ? vRows[0].nama_vendor : null;
+                            vendorName = (await getVendor(vendorSource, vendorId))?.nama_vendor || null;
                         }
                     } else if (finVendorMode === "offline") {
                         const offlineDesc = sanitize(req.body.offline_desc);
@@ -1911,7 +1915,7 @@ export const createPR = async (req, res) => {
                  company_id, outlet_id,
                  nama_barang, deskripsi, merk, qty, satuan_id, estimasi_harga, alasan_pembelian,
                  bank_id, nomor_rekening, atas_nama,
-                 vendor_mode, vendor, vendor_id, link_url, link_title,
+                 vendor_mode, vendor, vendor_id, vendor_source, link_url, link_title,
                  status,
                  approved_spv_by, approved_spv_at,
                  approved_ga_by, approved_ga_at,
@@ -1922,7 +1926,7 @@ export const createPR = async (req, res) => {
                      ?, ?,
                      ?, ?, ?, ?, ?, ?, ?,
                      ?, ?, ?,
-                     ?, ?, ?, ?, ?,
+                     ?, ?, ?, ?, ?, ?,
                      ?,
                      ?, ${isRutin || autoApproveSpv ? "NOW()" : "NULL"},
                      ?, ${isRutin ? "NOW()" : "NULL"},
@@ -1933,7 +1937,7 @@ export const createPR = async (req, res) => {
              companyId, outletId,
              namaBarang, deskripsi, merk, qty, satuanId, estimasiHarga, alasanPembelian,
              null, null, null,
-             vendorMode, vendorName, vendorId, linkUrl, linkTitle,
+             vendorMode, vendorName, vendorId, vendorSource, linkUrl, linkTitle,
              initialStatus,
              (isRutin || autoApproveSpv) ? employeeId : null,
              isRutin ? employeeId : null,
@@ -2098,6 +2102,7 @@ export const updatePR = async (req, res) => {
         let gaNoteVal  = row.ga_note;
         let vendorName = row.vendor;
         let vendorId   = row.vendor_id;
+        let vendorSource = row.vendor_source ?? null;
         let vendorModeNew = row.vendor_mode;
 
         if (isGAUser || (isFinanceUser && requiresGa === 0)) {
@@ -2106,10 +2111,10 @@ export const updatePR = async (req, res) => {
                 vendorModeNew = gaVendorMode;
                 if (gaVendorMode === "vendor") {
                     vendorId   = req.body.vendor_id ? Number(req.body.vendor_id) : null;
+                    vendorSource = vendorId ? normalizeVendorSource(req.body.vendor_source) : null;
                     vendorName = req.body.vendor ? titleCase(sanitize(req.body.vendor)) : null;
                     if (vendorId && !vendorName) {
-                        const vRows = await safeQuery(`SELECT nama_vendor FROM mst_vendor WHERE id = ?`, [vendorId]);
-                        vendorName = vRows.length ? vRows[0].nama_vendor : null;
+                        vendorName = (await getVendor(vendorSource, vendorId))?.nama_vendor || null;
                     }
                 } else if (gaVendorMode === "offline") {
                     const offlineDesc = sanitize(req.body.offline_desc);
@@ -2147,7 +2152,7 @@ export const updatePR = async (req, res) => {
                 nama_barang = ?, deskripsi = ?, merk = ?, qty = ?, satuan_id = ?,
                 estimasi_harga = ?, alasan_pembelian = ?,
                 bank_id = ?, nomor_rekening = ?, atas_nama = ?,
-                vendor_mode = ?, vendor = ?, vendor_id = ?, link_url = ?, link_title = ?,
+                vendor_mode = ?, vendor = ?, vendor_id = ?, vendor_source = ?, link_url = ?, link_title = ?,
                 ga_qty = ?, ga_merk = ?, ga_note = ?,
                 status = ?, rejection_reason = NULL, rejected_at = NULL, rejected_by = NULL,
                 ${setFinanceStamp ? `
@@ -2160,7 +2165,7 @@ export const updatePR = async (req, res) => {
             [type, gaRutin, requiresGa, tanggalPengajuan, companyId, outletId,
              namaBarang, deskripsi, merk, qty, satuanId, estimasiHarga, alasanPembelian,
              bankId, nomorRekening, atasNama,
-             vendorModeNew || vendorMode, vendorName, vendorId, linkUrl, linkTitle,
+             vendorModeNew || vendorMode, vendorName, vendorId, vendorId ? vendorSource : null, linkUrl, linkTitle,
              gaQtyVal, gaMerkVal, gaNoteVal,
              newStatus,
              ...(setFinanceStamp ? [employeeId, employeeId] : []),
@@ -2881,18 +2886,19 @@ export const approveGA = async (req, res) => {
 
         let vendorName = null;
         let vendorId   = null;
+        let vendorSource = null;
         let linkUrl    = null;
         let linkTitle  = null;
 
         if (vendorMode === "vendor") {
             vendorId   = req.body.vendor_id ? Number(req.body.vendor_id) : null;
+                    vendorSource = vendorId ? normalizeVendorSource(req.body.vendor_source) : null;
             vendorName = req.body.vendor ? titleCase(sanitize(req.body.vendor)) : null;
             if (!vendorName && !vendorId) {
                 return res.status(400).json({ message: "Nama vendor wajib diisi atau pilih dari daftar" });
             }
             if (vendorId && !vendorName) {
-                const vRows = await safeQuery(`SELECT nama_vendor FROM mst_vendor WHERE id = ?`, [vendorId]);
-                vendorName = vRows.length ? vRows[0].nama_vendor : null;
+                vendorName = (await getVendor(vendorSource, vendorId))?.nama_vendor || null;
             }
         } else if (vendorMode === "link") {
             linkUrl   = req.body.link_url   ? sanitize(req.body.link_url)   : null;
@@ -2913,11 +2919,11 @@ export const approveGA = async (req, res) => {
             // Hanya update vendor info (status tetap 4)
             await safeQuery(
                 `UPDATE tr_purchase_request SET
-                    ga_qty = ?, ga_merk = ?, vendor = ?, vendor_mode = ?, vendor_id = ?,
+                    ga_qty = ?, ga_merk = ?, vendor = ?, vendor_mode = ?, vendor_id = ?, vendor_source = ?,
                     link_url = ?, link_title = ?, ga_note = ?, ga_invoice = ?,
                     updated_at = NOW()
                  WHERE pr_id = ?`,
-                [gaQty, gaMerk, vendorName, vendorMode, vendorId, linkUrl, linkTitle, gaNote, gaInvoicePath, id]
+                [gaQty, gaMerk, vendorName, vendorMode, vendorId, vendorSource, linkUrl, linkTitle, gaNote, gaInvoicePath, id]
             );
         } else {
             // Full GA approval: set status 4
@@ -2925,11 +2931,11 @@ export const approveGA = async (req, res) => {
                 `UPDATE tr_purchase_request SET
                     status = 4,
                     approved_ga_by = ?, approved_ga_at = NOW(),
-                    ga_qty = ?, ga_merk = ?, vendor = ?, vendor_mode = ?, vendor_id = ?,
+                    ga_qty = ?, ga_merk = ?, vendor = ?, vendor_mode = ?, vendor_id = ?, vendor_source = ?,
                     link_url = ?, link_title = ?, ga_note = ?, ga_invoice = ?,
                     updated_at = NOW()
                  WHERE pr_id = ?`,
-                [employeeId, gaQty, gaMerk, vendorName, vendorMode, vendorId, linkUrl, linkTitle, gaNote, gaInvoicePath, id]
+                [employeeId, gaQty, gaMerk, vendorName, vendorMode, vendorId, vendorSource, linkUrl, linkTitle, gaNote, gaInvoicePath, id]
             );
         }
 
@@ -3043,13 +3049,20 @@ export const getPOData = async (req, res) => {
              LEFT JOIN mst_employee   fin_e   ON fin_e.employee_id = pr.approved_finance_by
              LEFT JOIN mst_employee   dir_e   ON dir_e.employee_id = 2
              LEFT JOIN mst_employee   paid_e  ON paid_e.employee_id = pr.paid_by
-             LEFT JOIN mst_vendor     v       ON v.id              = pr.vendor_id
+             LEFT JOIN mst_vendor     v       ON v.id              = pr.vendor_id AND COALESCE(pr.vendor_source, 'alora') = 'alora'
              WHERE pr.pr_id = ? AND pr.is_deleted = 0`,
             [id]
         );
         if (!rows.length) return res.status(404).json({ message: "Data tidak ditemukan" });
 
         const pr = rows[0];
+        // Vendor dari unit lain (Waschen / IKM / Cleanox) → ambil dari master vendor unit tsb
+        if (pr.vendor_id && normalizeVendorSource(pr.vendor_source) !== "alora") {
+            const v = await getVendor(pr.vendor_source, pr.vendor_id);
+            pr.vendor_nama_from_master = v?.nama_vendor ?? null;
+            pr.vendor_alamat = v?.alamat ?? null;
+            pr.vendor_telepon = v?.no_telepon_1 ?? null;
+        }
         // Reimburse: tersedia mulai status 2 (SPV Dept approved)
         // Pengajuan:  tersedia mulai status 2, PO mulai status 4
         const minStatus = 2;
@@ -3382,6 +3395,11 @@ export const processPayment = async (req, res) => {
         const classificationSplits = alloc.classificationSplits;
         const classificationName = alloc.classificationName;
 
+        // Item pembelian (WMS) → Warehouse Alora "Menunggu Diterima"
+        const prItems = await parsePrItemsInput(req.body.items ?? [], classificationIds);
+        if (prItems.error) return res.status(400).json({ message: prItems.error });
+        const itemsLabel = prItems.rows?.length ? ` | Item: ${formatPrItemsLabel(prItems.rows)}` : "";
+
         // Waktu pembayaran: gunakan yang dikirim frontend, fallback ke NOW() jika kosong
         const paidAtRaw = req.body.paid_at ? String(req.body.paid_at).trim() : null;
         // Validasi format datetime sederhana (YYYY-MM-DDTHH:mm atau YYYY-MM-DD HH:mm)
@@ -3424,6 +3442,7 @@ export const processPayment = async (req, res) => {
 
             await syncClassifications(id, classificationIds, classificationSplits);
             if (alloc.rows.length) await syncAllocations(id, alloc.rows);
+            await syncPrItems(id, prItems.rows || [], employeeId);
 
             if (paymentMethod === "cash") {
                 await safeQuery(
@@ -3450,7 +3469,7 @@ export const processPayment = async (req, res) => {
                 ? ` | Biaya Admin: Rp ${new Intl.NumberFormat("id-ID").format(adminFee)}`
                 : "";
             await writeLog(id, "paid", employeeId, me.full_name,
-                `Pembayaran reimburse dilakukan | Metode: ${paymentMethod} | Klasifikasi: ${classificationName}${nominalLabel}${adminFeeLabel}${paymentNote ? ` | ${paymentNote}` : ""}`);
+                `Pembayaran reimburse dilakukan | Metode: ${paymentMethod} | Klasifikasi: ${classificationName}${itemsLabel}${nominalLabel}${adminFeeLabel}${paymentNote ? ` | ${paymentNote}` : ""}`);
             await writeLog(id, "completed", employeeId, me.full_name,
                 "Reimburse selesai — bukti pembayaran dilampirkan oleh Team Finance");
 
@@ -3476,6 +3495,7 @@ export const processPayment = async (req, res) => {
 
         await syncClassifications(id, classificationIds, classificationSplits);
         if (alloc.rows.length) await syncAllocations(id, alloc.rows);
+        await syncPrItems(id, prItems.rows || [], employeeId);
 
         if (paymentMethod === "cash") {
             await safeQuery(
@@ -3504,7 +3524,7 @@ export const processPayment = async (req, res) => {
         const adminFeeLabel = adminFee
             ? ` | Biaya Admin: Rp ${new Intl.NumberFormat("id-ID").format(adminFee)}`
             : "";
-        const noteText = `${paymentMethod === "kredit" ? "PR diterbitkan (Kredit)" : "Pembayaran dilakukan"} | Metode: ${paymentMethod} | Klasifikasi: ${classificationName}${terminLabel}${nominalLabel}${adminFeeLabel}${paymentNote ? ` | ${paymentNote}` : ""}`;
+        const noteText = `${paymentMethod === "kredit" ? "PR diterbitkan (Kredit)" : "Pembayaran dilakukan"} | Metode: ${paymentMethod} | Klasifikasi: ${classificationName}${itemsLabel}${terminLabel}${nominalLabel}${adminFeeLabel}${paymentNote ? ` | ${paymentNote}` : ""}`;
         await writeLog(id, "paid", employeeId, me.full_name, noteText);
 
         const successMsg = paymentMethod === "kredit"
@@ -3661,6 +3681,10 @@ export const updatePaymentInfo = async (req, res) => {
         const classificationSplits = alloc.classificationSplits;
         const classificationName = alloc.classificationName;
 
+        // Item pembelian (WMS) — tidak dikirim (klien lama) = tidak diubah
+        const prItems = await parsePrItemsInput(req.body.items, classificationIds);
+        if (prItems.error) return res.status(400).json({ message: prItems.error });
+
         // Klasifikasi lama (multi; fallback ke kolom legacy jika junction kosong)
         const oldClassRows = await getClassificationsOfPr(id);
         let oldClassificationName = formatClassificationLabel(oldClassRows);
@@ -3695,6 +3719,7 @@ export const updatePaymentInfo = async (req, res) => {
 
         await syncClassifications(id, classificationIds, classificationSplits);
         if (alloc.rows.length) await syncAllocations(id, alloc.rows);
+        const itemSync = prItems.rows ? await syncPrItems(id, prItems.rows, employeeId) : null;
 
         if (paymentMethod === "cash") {
             const payRows = await safeQuery(
@@ -3729,10 +3754,15 @@ export const updatePaymentInfo = async (req, res) => {
             `Nominal: ${oldNominal} -> ${newNominal} | ` +
             `Metode: ${oldMethod} -> ${newMethod} | ` +
             `Klasifikasi: ${oldClassificationName} -> ${classificationName} | ` +
-            `Admin Fee: ${oldAdmin} -> ${newAdmin}`;
+            `Admin Fee: ${oldAdmin} -> ${newAdmin}` +
+            (itemSync && !itemSync.locked ? ` | Item: ${formatPrItemsLabel(prItems.rows) || "—"}` : "");
         await writeLog(id, "update_payment", employeeId, me.full_name, logMsg);
 
-        res.json({ message: "Info pembayaran berhasil diupdate" });
+        res.json({
+            message: itemSync?.locked
+                ? "Info pembayaran diupdate — item pembelian tidak diubah karena sudah diproses Warehouse"
+                : "Info pembayaran berhasil diupdate",
+        });
     } catch (err) {
         console.error("[updatePaymentInfo]", err);
         res.status(500).json({ message: "Gagal mengupdate info pembayaran" });
@@ -4055,5 +4085,22 @@ export const addInstallment = async (req, res) => {
     } catch (err) {
         console.error("[addInstallment]", err);
         res.status(500).json({ message: "Gagal mencatat pembayaran" });
+    }
+};
+
+
+// ════════════════════════════════════════════════════════════════════════════
+// GET /pengajuan/classification-items?ids=1,2
+// Item turunan (WMS) per klasifikasi untuk form bayar Finance.
+// → { data: { [classification_id]: [{ item_id, company_id, code, name, unit }] } }
+// ════════════════════════════════════════════════════════════════════════════
+export const getPaymentClassificationItems = async (req, res) => {
+    try {
+        const ids = String(req.query.ids || "").split(",").map(Number).filter(n => Number.isInteger(n) && n > 0);
+        const map = await getClassificationItemOptions(ids);
+        res.json({ data: Object.fromEntries(map) });
+    } catch (err) {
+        console.error("[getPaymentClassificationItems]", err);
+        res.status(500).json({ message: "Gagal memuat item turunan" });
     }
 };

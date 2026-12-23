@@ -61,11 +61,11 @@ import linenTransactionRoutes from "./routes/IKM/LinenTransaction/linenTransacti
 import linenTransactionKomersilRoutes from "./routes/IKM/LinenTransaction/linenTransactionKomersilRoutes.js";
 import bastLinenSewaRoutes from "./routes/IKM/LinenTransaction/bastLinenSewaRoutes.js";
 import purchaseRequestIKMRoutes from "./routes/IKM/purchaseRequestIKMRoutes.js";
-import operationalRoutes from "./routes/operationalRoutes.js";
 import internalRoutes from "./routes/internalRoutes.js";
 import complaintRoutes from "./routes/complaintRoutes.js";
 import pengajuanRoutes from "./routes/PurchaseRequest/pengajuan.routes.js";
 import masterClassificationRoutes from "./routes/PurchaseRequest/masterClassification.routes.js";
+import warehouseRoutes from "./routes/Warehouse/warehouse.routes.js";
 import docAloraRoutes from "./routes/docAloraRoutes.js";
 import csatNpsRoutes from "./routes/csatNpsRoutes.js";
 import b2bKoperasiRoutes from "./routes/B2B/B2B-Koperasi-2026/b2bKoperasiDashboardRoutes.js";
@@ -306,7 +306,6 @@ app.use("/assets/daily_evidence", express.static(path.join(ASSETS_BASE, "daily_e
 app.use("/assets", express.static(ASSETS_BASE));
 app.use("/assets/aset_photos", express.static(path.join(ASSETS_BASE, "aset_photos")));
 app.use("/assets/tasklist_evidence", express.static(path.join(ASSETS_BASE, "tasklist_evidence")));
-app.use("/assets/buktiLO", express.static(path.join(ASSETS_BASE, "buktiLO")));
 app.use("/assets/butkiLO", express.static(path.join(ASSETS_BASE, "butkiLO")));
 app.use("/assets/ikm_linen", express.static(path.join(ASSETS_BASE, "ikm_linen")));
 app.use("/assets/ikm_briefing", express.static(path.join(ASSETS_BASE, "ikm_briefing")));
@@ -438,12 +437,12 @@ app.use("/ikm/stock-opname", stockOpnameIKMRoutes);
 app.use("/ikm/linen-transactions", linenTransactionRoutes);
 app.use("/ikm/linen-transactions-komersil", linenTransactionKomersilRoutes);
 app.use("/ikm/bast-linen-sewa", bastLinenSewaRoutes);
-app.use("/operational", operationalRoutes);
 app.use("/internal", internalRoutes);
 app.use("/complaints", complaintRoutes);
 // master-classification harus didaftarkan lebih dulu agar tidak tertangkap
 // route dinamis "/pengajuan/:id" di pengajuanRoutes
 app.use("/pengajuan/master-classification", masterClassificationRoutes);
+app.use("/warehouse", warehouseRoutes); // Warehouse Management System (agent/WarehouseWaschen.md)
 app.use("/pengajuan", pengajuanRoutes);
 app.use("/pengajuan-ikm", purchaseRequestIKMRoutes);
 app.use("/doc-alora", docAloraRoutes);
