@@ -1,5 +1,5 @@
 // ════════════════════════════════════════════════════════════════════════════
-// DISTRIBUSI Warehouse Alora → outlet Waschen (Tahap 3, agent/WarehouseWaschen.md)
+// DISTRIBUSI Gudang Sentral → outlet Waschen (Tahap 3, agent/WarehouseWaschen.md)
 //   Header : my_waschen.tr_wh_transfer
 //   Baris  : my_waschen.tr_outlet_incoming (source = 'transfer'), status Dikirim
 //   Stok WH belum berkurang saat Dikirim (hanya terkunci sebagai "Dalam Pengiriman");
@@ -65,6 +65,7 @@ export const listDistributions = async (req, res) => {
         const params = [whId];
         if (status) { where.push("oi.status = ?"); params.push(status); }
         if (outletId) { where.push("oi.outlet_id = ?"); params.push(outletId); }
+        if (Number(req.query.item_id)) { where.push("oi.item_id = ?"); params.push(Number(req.query.item_id)); }
         if (search) {
             const unitHits = Object.entries(DEST_UNITS).filter(([, n]) => n.toLowerCase().includes(search)).map(([k]) => k);
             where.push(`(LOWER(t.transfer_no) LIKE ? OR LOWER(i.name) LIKE ? OR LOWER(o.full_name) LIKE ?${unitHits.length ? " OR oi.dest_unit IN (?)" : ""})`);

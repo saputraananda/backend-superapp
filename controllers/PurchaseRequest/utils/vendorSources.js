@@ -1,6 +1,6 @@
 /**
  * Vendor Pengajuan Alora bisa dipilih dari master vendor tiap unit bisnis (2026-12-23):
- *   alora   → DB utama mst_vendor (Warehouse Alora) — default untuk data lama (vendor_source NULL)
+ *   alora   → DB utama mst_vendor (Gudang Sentral) — default untuk data lama (vendor_source NULL)
  *   waschen → myWaschen.mst_vendor
  *   ikm     → ikm.mst_vendor_ikm
  *   cleanox → cleanox mst_vendor (bila tabel belum ada → dilewati)
@@ -11,7 +11,7 @@ import { safeQuery, safeMyWaschenQuery, safeIKMQuery, safeCleanoxQuery } from ".
 const ACTIVE = "(status IS NULL OR UPPER(status) IN ('AKTIF','ACTIVE','1'))";
 
 export const VENDOR_SOURCES = {
-  alora: { label: "Warehouse Alora", q: safeQuery, table: "mst_vendor" },
+  alora: { label: "Gudang Sentral", q: safeQuery, table: "mst_vendor" },
   waschen: { label: "Waschen Laundry", q: safeMyWaschenQuery, table: "mst_vendor" },
   ikm: { label: "PT Intersolusi Karya Mandiri", q: safeIKMQuery, table: "mst_vendor_ikm" },
   cleanox: { label: "PT Cleanox Alora Indonesia", q: safeCleanoxQuery, table: "mst_vendor" },

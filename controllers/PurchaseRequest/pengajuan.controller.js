@@ -77,7 +77,8 @@ import { pool } from "../../db/pool.js";
 
 import { mstOutlet } from "../../utils/outletSource.js";
 import { listAllVendors, getVendor, normalizeVendorSource } from "./utils/vendorSources.js";
-import { parsePrItemsInput, syncPrItems, getPrItems, formatPrItemsLabel, getClassificationItemOptions } from "../Warehouse/utils/prItems.js";
+import { parsePrItemsInput, syncPrItems, getPrItems, formatPrItemsLabel, getClassificationItemOptions,
+    getPurchaseItemOptions, parseGaItemsInput, syncGaItems, getGaItems } from "../Warehouse/utils/prItems.js";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
 
@@ -1661,6 +1662,7 @@ export const getDetail = async (req, res) => {
         const scope = await getScopesOfPr(id);
         const allocations = await getAllocationsOfPr(id);
         const items = await getPrItems(id);
+        const gaItems = await getGaItems(id);
 
         res.json({
             data: {
@@ -1671,6 +1673,7 @@ export const getDetail = async (req, res) => {
                 outlets: scope.outlets,
                 allocations,
                 items,
+                ga_items: gaItems,
             },
             attachments,
             logs,
@@ -1826,6 +1829,10 @@ export const createPR = async (req, res) => {
         let requiresGa = 1;
         let skipGaByFinance = false;
 
+        // Item inventori pilihan GA (opsional) — isian awal form bayar Finance
+        const gaItems = isGAUser && type === "pengajuan" ? await parseGaItemsInput(req.body.ga_items) : { rows: null, error: null };
+        if (gaItems.error) return res.status(400).json({ message: gaItems.error });
+
         if (isGAUser && type === "pengajuan") {
             gaRutin = ["rutin", "tidak_rutin"].includes(req.body.is_routine) ? req.body.is_routine : null;
             if (!gaRutin) {
@@ -1959,10 +1966,13 @@ export const createPR = async (req, res) => {
             );
         }
 
+        if (gaItems.rows?.length) await syncGaItems(prId, gaItems.rows, employeeId);
+
         await writeLog(prId, "created", employeeId, me.full_name,
             (skipGaByFinance
                 ? "Pengajuan dibuat & diajukan (Finance — tanpa approval GA)"
-                : "Pengajuan dibuat & diajukan") + ` | Kategori: ${scopeLabel(scope)}`);
+                : "Pengajuan dibuat & diajukan") + ` | Kategori: ${scopeLabel(scope)}`
+            + (gaItems.rows?.length ? ` | Item inventori: ${formatPrItemsLabel(gaItems.rows)}` : ""));
 
         if (isRutin) {
             await writeLog(prId, "approved_spv", employeeId, me.full_name,
@@ -2016,10 +2026,13 @@ export const updatePR = async (req, res) => {
 
         // GA can edit at any status < 5 (before Finance approve)
         const isGAUser = isGA(me.position_name);
+        let gaItemsUpd = { rows: null, error: null };
         if (isGAUser) {
             if (Number(row.status) >= 5) {
                 return res.status(400).json({ message: "Pengajuan sudah diproses Finance, tidak bisa diedit" });
             }
+            gaItemsUpd = await parseGaItemsInput(req.body.ga_items);
+            if (gaItemsUpd.error) return res.status(400).json({ message: gaItemsUpd.error });
         } else {
             if (![1, 2, 9].includes(Number(row.status))) {
                 return res.status(400).json({ message: "Pengajuan pada status ini tidak bisa diedit" });
@@ -2185,8 +2198,11 @@ export const updatePR = async (req, res) => {
             );
         }
 
+        if (gaItemsUpd.rows) await syncGaItems(id, gaItemsUpd.rows, employeeId);
+
         await writeLog(id, "updated", employeeId, me?.full_name,
-            `Pengajuan diperbarui | Kategori: ${scopeLabel(scope)}`);
+            `Pengajuan diperbarui | Kategori: ${scopeLabel(scope)}`
+            + (gaItemsUpd.rows ? ` | Item inventori: ${formatPrItemsLabel(gaItemsUpd.rows) || "-"}` : ""));
 
         res.json({ message: "Pengajuan berhasil diperbarui" });
     } catch (err) {
@@ -2910,6 +2926,9 @@ export const approveGA = async (req, res) => {
             if (!vendorName) return res.status(400).json({ message: "Keterangan offline wajib diisi" });
         }
 
+        const gaItems = await parseGaItemsInput(req.body.ga_items);
+        if (gaItems.error) return res.status(400).json({ message: gaItems.error });
+
         let gaInvoicePath = pr.ga_invoice; // keep existing by default
         if (req.file) {
             gaInvoicePath = `purchase/${req.file.filename}`;
@@ -2946,7 +2965,10 @@ export const approveGA = async (req, res) => {
             gaMerk  ? `Merk direvisi: ${gaMerk}` : null,
             gaNote  ? `Catatan: ${gaNote}` : null,
             req.file ? "Invoice GA dilampirkan" : null,
+            gaItems.rows ? `Item inventori: ${formatPrItemsLabel(gaItems.rows) || "-"}` : null,
         ].filter(Boolean).join(" | ");
+
+        if (gaItems.rows) await syncGaItems(id, gaItems.rows, employeeId);
 
         await writeLog(id, isVendorUpdateOnly ? "vendor_updated" : "approved_ga", employeeId, me.full_name, noteParts);
 
@@ -3069,6 +3091,10 @@ export const getPOData = async (req, res) => {
         if (Number(pr.status) < minStatus || Number(pr.status) === 9) {
             return res.status(400).json({ message: "Dokumen belum tersedia pada status ini" });
         }
+
+        // Rincian item untuk PR/PO: item final (dibayar Finance), atau rencana pilihan GA
+        pr.items = await getPrItems(id);
+        pr.ga_items = await getGaItems(id);
 
         res.json({ data: pr });
     } catch (err) {
@@ -3395,7 +3421,7 @@ export const processPayment = async (req, res) => {
         const classificationSplits = alloc.classificationSplits;
         const classificationName = alloc.classificationName;
 
-        // Item pembelian (WMS) → Warehouse Alora "Menunggu Diterima"
+        // Item pembelian (WMS) → Gudang Sentral "Menunggu Diterima"
         const prItems = await parsePrItemsInput(req.body.items ?? [], classificationIds);
         if (prItems.error) return res.status(400).json({ message: prItems.error });
         const itemsLabel = prItems.rows?.length ? ` | Item: ${formatPrItemsLabel(prItems.rows)}` : "";
@@ -4088,6 +4114,19 @@ export const addInstallment = async (req, res) => {
     }
 };
 
+
+// ════════════════════════════════════════════════════════════════════════════
+// GET /pengajuan/inventory-items
+// Semua item inventori aktif + induk klasifikasinya — pilihan item GA & form bayar.
+// ════════════════════════════════════════════════════════════════════════════
+export const getInventoryItemOptions = async (_req, res) => {
+    try {
+        res.json({ data: await getPurchaseItemOptions() });
+    } catch (err) {
+        console.error("[getInventoryItemOptions]", err);
+        res.status(500).json({ message: "Gagal memuat item inventori" });
+    }
+};
 
 // ════════════════════════════════════════════════════════════════════════════
 // GET /pengajuan/classification-items?ids=1,2

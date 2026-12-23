@@ -353,6 +353,38 @@ export const listStock = async (req, res) => {
                    ON x.id = l.id`, [whId]
             ),
         ]);
+        // Periode (opsional): Stok Awal = stok akhir sebelum date_from, Stock In = masuk di periode, SO = SO terakhir di periode
+        const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ""));
+        const dateFrom = isDate(req.query.date_from) ? req.query.date_from : null;
+        const dateTo = isDate(req.query.date_to) ? req.query.date_to : null;
+        const awalMap = new Map(), inMap = new Map(), soMap = new Map();
+        if (dateFrom && dateTo) {
+            const from = `${dateFrom} 00:00:00`, to = `${dateTo} 23:59:59`;
+            const [[awal], [ins], [sos]] = await Promise.all([
+                safeMyWaschenQuery(
+                    `SELECT l.item_id, l.qty_after FROM tr_wh_log l
+                     JOIN (SELECT item_id, MAX(id) AS id FROM tr_wh_log
+                           WHERE warehouse_id = ? AND created_at < ? GROUP BY item_id) x ON x.id = l.id`, [whId, from]
+                ),
+                safeMyWaschenQuery(
+                    `SELECT item_id, SUM(qty) AS qty FROM tr_wh_log
+                     WHERE warehouse_id = ? AND movement = 'IN' AND created_at BETWEEN ? AND ? GROUP BY item_id`, [whId, from, to]
+                ),
+                safeMyWaschenQuery(
+                    `SELECT c.item_id, c.qty_counted, c.qty_system_before, c.employee_id, c.counted_at FROM tr_stock_count c
+                     JOIN (SELECT item_id, MAX(id) AS id FROM tr_stock_count
+                           WHERE location_type = 'warehouse' AND location_id = ? AND counted_at BETWEEN ? AND ? GROUP BY item_id) x
+                       ON x.id = c.id`, [whId, from, to]
+                ),
+            ]);
+            awal.forEach((a) => awalMap.set(Number(a.item_id), r2(a.qty_after)));
+            ins.forEach((a) => inMap.set(Number(a.item_id), r2(a.qty)));
+            const names = await employeeNames(sos.map((x) => x.employee_id));
+            sos.forEach((x) => soMap.set(Number(x.item_id), {
+                qty: r2(x.qty_counted), diff: r2(x.qty_counted - x.qty_system_before),
+                at: x.counted_at, by: names.get(Number(x.employee_id)) || null,
+            }));
+        }
         const stockMap = new Map(stock.map((s) => [Number(s.item_id), s]));
         const transitMap = new Map(transit.map((t) => [Number(t.item_id), r2(t.qty)]));
         const priceMap = new Map(prices.map((p) => [Number(p.item_id), Number(p.unit_price)]));
@@ -367,6 +399,8 @@ export const listStock = async (req, res) => {
                     qty_current: qty, in_transit: inTransit, available: r2(qty - inTransit),
                     min_stock: r2(s?.min_stock), last_price: priceMap.get(Number(i.id)) ?? null,
                     updated_at: s?.updated_at || null, has_row: !!s,
+                    stok_awal: awalMap.get(Number(i.id)) || 0, stock_in: inMap.get(Number(i.id)) || 0,
+                    so: soMap.get(Number(i.id)) || null,
                 };
             })
             .filter((r) => (!onlyStock || r.has_row) && (!search || `${r.name} ${r.code || ""}`.toLowerCase().includes(search)));

@@ -53,7 +53,22 @@ const MAIN_TABLES = [
         KEY \`idx_pri_status\` (\`wh_status\`),
         KEY \`idx_pri_item\` (\`company_id\`,\`item_id\`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
-      COMMENT='Item pembelian per pengajuan (dipilih Finance saat bayar) + status terima Warehouse Alora'`,
+      COMMENT='Item pembelian per pengajuan (dipilih Finance saat bayar) + status terima Gudang Sentral'`,
+    `CREATE TABLE IF NOT EXISTS \`tr_purchase_request_item_plan\` (
+        \`id\` int unsigned NOT NULL AUTO_INCREMENT,
+        \`pr_id\` int NOT NULL,
+        \`company_id\` int NOT NULL,
+        \`item_id\` int unsigned NOT NULL,
+        \`item_name\` varchar(150) NOT NULL COMMENT 'snapshot nama item',
+        \`unit\` varchar(30) DEFAULT NULL COMMENT 'snapshot satuan',
+        \`qty\` decimal(14,2) NOT NULL DEFAULT '0.00',
+        \`unit_price\` decimal(14,2) DEFAULT NULL COMMENT 'perkiraan harga satuan dari GA',
+        \`created_by\` int DEFAULT NULL,
+        \`created_at\` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (\`id\`),
+        KEY \`idx_prip_pr\` (\`pr_id\`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+      COMMENT='Item rencana pilihan GA (saat mengajukan / ACC GA) — isian awal form bayar Finance, belum masuk Warehouse'`,
 ];
 
 // Master vendor PT Cleanox Alora Indonesia (DB cleanox) — struktur sama dengan vendor Waschen
@@ -73,7 +88,7 @@ const CLEANOX_VENDOR_DDL = `CREATE TABLE IF NOT EXISTS \`mst_vendor\` (
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci`;
 
 const MW_TABLES = [
-    // Master vendor Waschen Laundry (terpisah dari vendor Warehouse Alora di DB utama)
+    // Master vendor Waschen Laundry (terpisah dari vendor Gudang Sentral di DB utama)
     `CREATE TABLE IF NOT EXISTS \`mst_vendor\` (
         \`id\` int NOT NULL,
         \`nama_vendor\` varchar(100) NOT NULL,
@@ -219,7 +234,7 @@ async function ensureWarehouseSchema() {
     for (const sql of MW_TABLES) await safeMyWaschenQuery(sql);
     await safeCleanoxQuery(CLEANOX_VENDOR_DDL);
 
-    // Pengajuan Alora: vendor bisa dari master vendor unit mana pun (NULL = Warehouse Alora / data lama)
+    // Pengajuan Alora: vendor bisa dari master vendor unit mana pun (NULL = Gudang Sentral / data lama)
     if (!(await hasColumn(safeQuery, "tr_purchase_request", "vendor_source"))) {
         await safeQuery(
             `ALTER TABLE \`tr_purchase_request\`
@@ -233,6 +248,27 @@ async function ensureWarehouseSchema() {
              ADD COLUMN \`item_id\` int unsigned NULL COMMENT 'Item turunan kategori (WMS); NULL = bukan barang inventory' AFTER \`category\``
         );
     }
+
+    // Petty cash multi item (qty + harga per item). Data lama tr_petty_cash.item_id (satu item) disalin ke sini;
+    // tr_petty_cash.item_id tetap diisi item pertama (kompatibel). POS membuat Barang Masuk per item.
+    await safeMyWaschenQuery(
+        `CREATE TABLE IF NOT EXISTS \`tr_petty_cash_item\` (
+            \`id\` int unsigned NOT NULL AUTO_INCREMENT,
+            \`petty_cash_id\` int NOT NULL,
+            \`item_id\` int unsigned NOT NULL COMMENT 'mst_inventory_item.id',
+            \`qty\` decimal(14,2) NOT NULL DEFAULT '1.00',
+            \`unit_price\` decimal(14,2) DEFAULT NULL,
+            \`created_at\` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (\`id\`),
+            UNIQUE KEY \`uq_pci_item\` (\`petty_cash_id\`,\`item_id\`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+          COMMENT='Item barang petty cash (dipilih admin SuperApp) — Barang Masuk outlet per item'`
+    );
+    await safeMyWaschenQuery(
+        `INSERT IGNORE INTO tr_petty_cash_item (petty_cash_id, item_id, qty, unit_price)
+         SELECT id, item_id, COALESCE(NULLIF(qty, 0), 1), unit_price FROM tr_petty_cash
+         WHERE item_id IS NOT NULL AND type = 'Keluar'`
+    );
 
     // Tahap 3: distribusi boleh dibatalkan Warehouse selama belum diterima outlet
     const [[st]] = await safeMyWaschenQuery(

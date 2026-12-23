@@ -1,6 +1,7 @@
 import { safeMyWaschenQuery, safeQuery } from "../../../db/pool.js";
 import { notifyPosPettyCashUpdated } from "../utils/notifyPosPettyCash.js";
 import { posFileUrl } from "../utils/waschenPosUpload.js";
+import { getWaschenItems } from "../../Warehouse/utils/whItems.js";
 
 function num(v, fallback = 0) {
   const n = Number(v);
@@ -35,7 +36,63 @@ async function assertEmployee(employeeId) {
   return rows[0];
 }
 
-function mapPettyCashRow(row, empMap = {}) {
+const r2 = (n) => Math.round(Number(n) * 100) / 100;
+
+/** Item barang petty cash (multi item): Map<petty_cash_id, [{itemId, name, unit, qty, unitPrice}]> */
+async function loadPettyItems(ids) {
+  const out = new Map();
+  if (!ids.length) return out;
+  try {
+    const [rows] = await safeMyWaschenQuery(
+      `SELECT pi.petty_cash_id, pi.item_id, pi.qty, pi.unit_price, i.name, COALESCE(u.symbol, u.name) AS unit
+       FROM tr_petty_cash_item pi
+       LEFT JOIN mst_inventory_item i ON i.id = pi.item_id
+       LEFT JOIN mst_unit u ON u.id = i.unit_id
+       WHERE pi.petty_cash_id IN (?) ORDER BY pi.id`,
+      [ids]
+    );
+    for (const r of rows) {
+      const k = Number(r.petty_cash_id);
+      out.set(k, [...(out.get(k) || []), {
+        itemId: Number(r.item_id), name: r.name || `Item #${r.item_id}`, unit: r.unit || null,
+        qty: num(r.qty, 1), unitPrice: r.unit_price != null ? num(r.unit_price) : null,
+      }]);
+    }
+  } catch (err) {
+    if (err?.code !== "ER_NO_SUCH_TABLE") throw err;
+  }
+  return out;
+}
+
+/**
+ * Validasi item dari form admin: [{itemId, qty, unitPrice}]. Item boleh di luar turunan kategori
+ * (hanya peringatan di UI), asal item inventori aktif. @returns {{ rows: Array|null, error: string|null }}
+ */
+async function parsePettyItems(raw) {
+  if (!Array.isArray(raw)) return { rows: null, error: null };
+  const ids = [...new Set(raw.map((r) => Number(r?.itemId)).filter((n) => n > 0))];
+  const items = new Map((await getWaschenItems(ids)).map((i) => [Number(i.id), i]));
+  const rows = [];
+  const seen = new Set();
+  for (const r of raw) {
+    const iid = Number(r?.itemId);
+    const it = items.get(iid);
+    if (!it) return { rows: null, error: "Item inventori tidak ditemukan / nonaktif" };
+    if (seen.has(iid)) return { rows: null, error: `Item "${it.name}" dipilih dua kali` };
+    seen.add(iid);
+    const qty = r2(r?.qty);
+    if (!(qty > 0)) return { rows: null, error: `Qty "${it.name}" wajib lebih dari 0` };
+    const price = r?.unitPrice === "" || r?.unitPrice == null ? null : r2(r.unitPrice);
+    if (price != null && !(price >= 0)) return { rows: null, error: `Harga "${it.name}" tidak valid` };
+    rows.push({ itemId: iid, qty, unitPrice: price });
+  }
+  return { rows, error: null };
+}
+
+const sameItems = (a, b) => JSON.stringify((a || []).map((r) => [r.itemId, r2(r.qty), r.unitPrice == null ? null : r2(r.unitPrice)]))
+  === JSON.stringify((b || []).map((r) => [r.itemId, r2(r.qty), r.unitPrice == null ? null : r2(r.unitPrice)]));
+
+function mapPettyCashRow(row, empMap = {}, itemMap = new Map()) {
   return {
     id: row.id,
     outletId: row.outlet_id,
@@ -49,6 +106,7 @@ function mapPettyCashRow(row, empMap = {}) {
     category: row.category,
     // Item turunan kategori (WMS) — dipilih admin saat ACC, bukan di POS
     itemId: row.item_id != null ? Number(row.item_id) : null,
+    items: itemMap.get(Number(row.id)) || [],
     isPettyCash: parseIsPettyCash(row.is_petty_cash, 1) === 1,
     amount: num(row.amount),
     // Uang Keluar: qty × harga satuan = amount (data lama / Uang Masuk: qty 1)
@@ -112,7 +170,8 @@ async function attachEmployeeNames(rows) {
     );
     empMap = Object.fromEntries(emps.map((e) => [e.employee_id, e.full_name]));
   }
-  return rows.map((r) => mapPettyCashRow(r, empMap));
+  const itemMap = await loadPettyItems(rows.map((r) => Number(r.id)));
+  return rows.map((r) => mapPettyCashRow(r, empMap, itemMap));
 }
 
 function toDateInput(d) {
@@ -386,18 +445,27 @@ export const updatePettyCash = async (req, res) => {
       return res.status(404).json({ success: false, message: "Outlet tidak ditemukan" });
     }
 
-    // Item turunan: hanya Uang Keluar dari kategori yang punya item; selain itu dikosongkan.
-    let itemId = row.item_id != null ? Number(row.item_id) : null;
-    if (type === "Keluar") {
-      const allowed = await categoryItemIds(category);
-      if (req.body?.itemId !== undefined) itemId = Number(req.body.itemId) || null;
-      if (!allowed.length) itemId = null;
-      else if (itemId && !allowed.includes(itemId)) {
-        return res.status(400).json({ success: false, message: "Item tidak termasuk kategori ini" });
-      }
-    } else {
-      itemId = null;
+    // Item barang multi (Uang Keluar saja): body.items [{itemId, qty, unitPrice}]. Uang Masuk selalu tanpa item.
+    // Setelah ada item yang diproses outlet (Barang Masuk), daftar item dikunci.
+    const current = (await loadPettyItems([Number(id)])).get(Number(id)) || [];
+    let newItems = null; // null = tidak berubah
+    if (type !== "Keluar") {
+      if (current.length) newItems = [];
+    } else if (req.body?.items !== undefined) {
+      const parsed = await parsePettyItems(req.body.items);
+      if (parsed.error) return res.status(400).json({ success: false, message: parsed.error });
+      if (parsed.rows && !sameItems(parsed.rows, current)) newItems = parsed.rows;
     }
+    if (newItems) {
+      const [[processed]] = await safeMyWaschenQuery(
+        `SELECT COUNT(*) AS n FROM tr_outlet_incoming WHERE source = 'petty_cash' AND source_id = ?`, [id]
+      );
+      if (Number(processed?.n) > 0) {
+        return res.status(400).json({ success: false, message: "Barang sudah diproses outlet (Barang Masuk) — item tidak bisa diubah" });
+      }
+    }
+    const finalItems = newItems ?? current;
+    const itemId = type === "Keluar" && finalItems.length ? finalItems[0].itemId : null;
 
     await safeMyWaschenQuery(
       `UPDATE tr_petty_cash
@@ -414,6 +482,15 @@ export const updatePettyCash = async (req, res) => {
        WHERE id = ?`,
       [outletId, type, category, isPettyCash, amount, qty, unitPrice, description, itemId, id]
     );
+    if (newItems) {
+      await safeMyWaschenQuery(`DELETE FROM tr_petty_cash_item WHERE petty_cash_id = ?`, [id]);
+      if (newItems.length) {
+        await safeMyWaschenQuery(
+          `INSERT INTO tr_petty_cash_item (petty_cash_id, item_id, qty, unit_price) VALUES ?`,
+          [newItems.map((r) => [id, r.itemId, r.qty, r.unitPrice])]
+        );
+      }
+    }
 
     notifyPosPettyCashUpdated({ id, outletId });
     if (Number(row.outlet_id) !== Number(outletId)) notifyPosPettyCashUpdated({ outletId: row.outlet_id });
@@ -443,7 +520,8 @@ export const approvePettyCash = async (req, res) => {
       return res.status(400).json({ success: false, message: `Status sudah ${row.status}, tidak bisa disetujui` });
     }
     // Kategori ber-item turunan: admin wajib memilih item barang sebelum ACC
-    if (row.type === "Keluar" && !row.item_id && (await categoryItemIds(row.category)).length) {
+    if (row.type === "Keluar" && !((await loadPettyItems([Number(id)])).get(Number(id)) || []).length
+        && (await categoryItemIds(row.category)).length) {
       return res.status(400).json({ success: false, message: "Pilih item barang yang dibeli sebelum menyetujui" });
     }
 

@@ -2,7 +2,7 @@ import { safeQuery, safeMyWaschenQuery, safeCleanoxQuery } from "../../db/pool.j
 
 /**
  * CRUD master vendor — satu logika untuk tiap unit bisnis (tabel `mst_vendor`, kolom sama):
- *   Warehouse Alora → DB utama (waschen) — juga dipakai Pengajuan Alora & Training
+ *   Gudang Sentral → DB utama (waschen) — juga dipakai Pengajuan Alora & Training
  *   Waschen Laundry → DB myWaschen
  *   PT Cleanox Alora Indonesia → DB cleanox
  * IKM punya ikm.mst_vendor_ikm sendiri (controller IKM).
@@ -68,7 +68,7 @@ export function makeVendorController(q) {
   return { getAll, getById, create, update, remove };
 }
 
-// Warehouse Alora (DB utama) — route /vendors
+// Gudang Sentral (DB utama) — route /vendors
 export const { getAll, getById, create, update, remove } = makeVendorController(safeQuery);
 // Waschen Laundry (myWaschen) — route /warehouse/waschen/vendors
 export const waschenVendor = makeVendorController(safeMyWaschenQuery);
