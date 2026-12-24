@@ -686,6 +686,25 @@ const writeLog = async (prId, action, employeeId, name, note = null) => {
 // ════════════════════════════════════════════════════════════════════════════
 // MASTER ENDPOINTS (untuk dropdown form)
 // ════════════════════════════════════════════════════════════════════════════
+// Saran "Nama Barang" dari pengajuan sebelumnya (unik, paling sering dulu)
+export const getNameSuggestions = async (req, res) => {
+    try {
+        const type = req.query.type === "reimburse" ? "reimburse" : "pengajuan";
+        const rows = await safeQuery(
+            `SELECT MIN(TRIM(nama_barang)) AS nama, COUNT(*) AS n, MAX(created_at) AS last_at
+             FROM tr_purchase_request
+             WHERE is_deleted = 0 AND type = ? AND TRIM(COALESCE(nama_barang,'')) <> ''
+             GROUP BY LOWER(TRIM(nama_barang))
+             ORDER BY n DESC, last_at DESC
+             LIMIT 2000`, [type]
+        );
+        res.json({ data: rows.map(r => r.nama) });
+    } catch (err) {
+        console.error("[getNameSuggestions]", err);
+        res.status(500).json({ message: "Gagal memuat saran nama barang" });
+    }
+};
+
 export const getSatuan = async (_req, res) => {
     try {
         const data = await safeQuery(

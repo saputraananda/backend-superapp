@@ -2,7 +2,7 @@ import { Router } from "express";
 import { requireAuth } from "../../middleware/auth.js";
 import { uploadPurchase } from "../../middleware/upload.js";
 import {
-    getSatuan, getCompanies, getOutlets, getVendors, getPeriods, getDepartments,
+    getSatuan, getNameSuggestions, getCompanies, getOutlets, getVendors, getPeriods, getDepartments,
     getClassifications, createClassification, getEmployeeOptions,
     getDashboard, getByClassification, getClassificationItems, exportByClassification,
     listMy, listDepartment, listApproval, listAll, listGaReview, getDetail,
@@ -20,6 +20,7 @@ const router = Router();
 
 // ── Master / lookup ──
 router.get("/satuan",      requireAuth, getSatuan);
+router.get("/name-suggestions", requireAuth, getNameSuggestions);
 router.get("/companies",   requireAuth, getCompanies);
 router.get("/outlets",     requireAuth, getOutlets);
 router.get("/vendors",     requireAuth, getVendors);

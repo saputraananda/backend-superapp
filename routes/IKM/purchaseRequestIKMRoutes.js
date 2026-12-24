@@ -6,7 +6,7 @@ import {
     createPR, updatePR, deletePR, deleteAttachment,
     approvePR, rejectPR, payPR, completePR,
     listClassifications, saveClassification, deleteClassification,
-    getPositions, getClassificationOptions, getByClassification, getClassificationItems, exportByClassification, getCredit,
+    getPositions, getNameSuggestions, getClassificationOptions, getByClassification, getClassificationItems, exportByClassification, getCredit,
     getEmployeeOptions, editData, editItem, editPayment, addAttachments,
 } from "../../controllers/IKM/PurchaseRequest/purchaseRequestIKMController.js";
 
@@ -17,6 +17,7 @@ router.get("/meta", requireAuth, getMeta);
 router.get("/dashboard", requireAuth, getDashboard);
 router.get("/list", requireAuth, listPR);
 router.get("/positions", requireAuth, getPositions);
+router.get("/name-suggestions", requireAuth, getNameSuggestions);
 router.get("/classification-options", requireAuth, getClassificationOptions);
 router.get("/by-classification", requireAuth, getByClassification);
 router.get("/by-classification/items", requireAuth, getClassificationItems);

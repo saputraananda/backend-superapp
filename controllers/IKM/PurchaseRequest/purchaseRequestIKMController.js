@@ -566,6 +566,24 @@ const classificationData = async (me, query) => {
     return { rows, alloc };
 };
 
+// Saran "Nama Barang" dari pengajuan IKM sebelumnya (unik, paling sering dulu)
+export const getNameSuggestions = async (req, res) => {
+    try {
+        const me = await requireMe(req, res); if (!me) return;
+        const type = req.query.type === "reimburse" ? "reimburse" : "pengajuan";
+        const rows = await q(`SELECT MIN(TRIM(nama_barang)) AS nama, COUNT(*) AS n, MAX(created_at) AS last_at
+             FROM tr_purchase_request
+             WHERE is_deleted = 0 AND type = ? AND TRIM(COALESCE(nama_barang,'')) <> ''
+             GROUP BY LOWER(TRIM(nama_barang))
+             ORDER BY n DESC, last_at DESC
+             LIMIT 2000`, [type]);
+        res.json({ data: rows.map((r) => r.nama) });
+    } catch (err) {
+        console.error("[pengajuan-ikm name-suggestions]", err);
+        res.status(500).json({ message: err.message });
+    }
+};
+
 export const getPositions = async (req, res) => {
     try {
         const me = await requireMe(req, res); if (!me) return;
