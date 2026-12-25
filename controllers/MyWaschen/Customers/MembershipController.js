@@ -20,14 +20,18 @@ const EXPIRED_EXPR = "(tm.status <> 'Active' OR tm.end_date < CURDATE())";
  * Total top-up saldo per customer. Tidak difilter membership_id: top-up hasil migrasi Smartlink
  * ("Pembelian e-money Smartlink | MEMBER DIAMOND") tidak terhubung ke tr_membership.
  */
-const TOPUP_TOTAL = `(SELECT COALESCE(SUM(d.amount), 0) FROM tr_customer_deposit d
-   WHERE d.customer_id = tm.customer_id AND d.type = 'Topup')`;
+const topupTotal = (outletId) => `(SELECT COALESCE(SUM(d.amount), 0) FROM tr_customer_deposit d
+   WHERE d.customer_id = tm.customer_id AND d.type = 'Topup'${outletId ? ` AND d.outlet_id = ${Number(outletId)}` : ""})`;
+const TOPUP_TOTAL = topupTotal(null);
+
+/** Outlet membership = outlet tempat membership dibuat (bukan outlet utama customer). */
+const MEMBER_OUTLET = "COALESCE(tm.outlet_id, c.preferred_outlet_id)";
 
 const FROM_SQL = `
   FROM ${LATEST_MEMBERSHIP}
   JOIN mst_customer c ON c.id = tm.customer_id
   LEFT JOIN mst_membership_package mp ON mp.id = tm.package_id
-  LEFT JOIN mst_outlet o ON o.id = c.preferred_outlet_id
+  LEFT JOIN mst_outlet o ON o.id = COALESCE(tm.outlet_id, c.preferred_outlet_id)
 `;
 
 const SORT_EXPR = {
@@ -49,7 +53,10 @@ export const getMemberships = async (req, res) => {
     const status = String(req.query.status || "").trim(); // aktif | berakhir
     const dateFrom = String(req.query.dateFrom || "").trim().slice(0, 10);
     const dateTo = String(req.query.dateTo || "").trim().slice(0, 10);
-    const sortExpr = SORT_EXPR[String(req.query.sortBy || "")] || "tm.start_date";
+    // Filter outlet: total top up hanya yang terjadi di outlet itu
+    const topupSql = outletId ? topupTotal(outletId) : TOPUP_TOTAL;
+    const sortKey = String(req.query.sortBy || "");
+    const sortExpr = sortKey === "total_topup" ? topupSql : SORT_EXPR[sortKey] || "tm.start_date";
     const sortDir = String(req.query.sortDir || "desc").toLowerCase() === "asc" ? "ASC" : "DESC";
     // limit=all → semua baris (satu halaman); selain itu maks 200 per halaman
     const all = String(req.query.limit || "").toLowerCase() === "all";
@@ -65,8 +72,10 @@ export const getMemberships = async (req, res) => {
       params.push(like, like, like, like, like);
     }
     if (outletId) {
-      where.push("c.preferred_outlet_id = ?");
-      params.push(Number(outletId));
+      // Member outlet ini = membership dibuat di sini ATAU pernah top up di sini
+      where.push(`(${MEMBER_OUTLET} = ? OR EXISTS (SELECT 1 FROM tr_customer_deposit dx
+        WHERE dx.customer_id = tm.customer_id AND dx.type = 'Topup' AND dx.amount > 0 AND dx.outlet_id = ?))`);
+      params.push(Number(outletId), Number(outletId));
     }
     if (packageId) {
       where.push("tm.package_id = ?");
@@ -88,7 +97,7 @@ export const getMemberships = async (req, res) => {
       `SELECT COUNT(*) AS total,
               COALESCE(SUM(NOT ${EXPIRED_EXPR}), 0) AS active,
               COALESCE(SUM(${EXPIRED_EXPR}), 0) AS expired,
-              COALESCE(SUM(${TOPUP_TOTAL}), 0) AS top_up_total
+              COALESCE(SUM(${topupSql}), 0) AS top_up_total
        ${FROM_SQL} ${whereSql}`,
       params
     );
@@ -101,7 +110,7 @@ export const getMemberships = async (req, res) => {
     );
 
     const [rows] = await safeMyWaschenQuery(
-      `SELECT tm.id AS membership_id, tm.customer_id, tm.status, tm.start_date, tm.end_date, ${TOPUP_TOTAL} AS total_topup,
+      `SELECT tm.id AS membership_id, tm.customer_id, tm.status, tm.start_date, tm.end_date, ${topupSql} AS total_topup,
               ${EXPIRED_EXPR} AS expired,
               DATEDIFF(tm.end_date, CURDATE()) AS days_left,
               c.customer_code, c.name, c.phone, c.deposit_balance, c.address, c.full_address, c.city,
@@ -138,8 +147,9 @@ export const getMembershipPayments = async (req, res) => {
     const { customerId } = req.params;
     const [rows] = await safeMyWaschenQuery(
       `SELECT d.id, d.amount, d.payment_method, d.payment_proof_url, d.notes, d.created_at,
-              mp.name AS package_name, mp.tier AS package_tier
+              mp.name AS package_name, mp.tier AS package_tier, o.name AS outlet_name
        FROM tr_customer_deposit d
+       LEFT JOIN mst_outlet o ON o.id = d.outlet_id
        LEFT JOIN tr_membership m ON m.id = d.membership_id
        LEFT JOIN mst_membership_package mp ON mp.id = m.package_id
        WHERE d.customer_id = ? AND d.type = 'Topup' AND d.amount > 0
