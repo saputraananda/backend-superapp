@@ -2,7 +2,7 @@ import { Router } from "express";
 import { requireAuth } from "../../middleware/auth.js";
 import { uploadPurchase } from "../../middleware/upload.js";
 import {
-    getSatuan, getCompanies, getOutlets, getVendors, getPeriods, getDepartments,
+    getSatuan, getNameSuggestions, getCompanies, getOutlets, getVendors, getPeriods, getDepartments,
     getClassifications, createClassification, getEmployeeOptions,
     getDashboard, getByClassification, getClassificationItems, exportByClassification,
     listMy, listDepartment, listApproval, listAll, listGaReview, getDetail,
@@ -13,13 +13,14 @@ import {
     approveGA, rejectGA, getPOData,
     approveFinance, rejectFinance,
     processPayment, rejectPayment, completePR,
-    updatePaymentInfo, getOutletQty,
+    updatePaymentInfo, getOutletQty, getPaymentClassificationItems, getInventoryItemOptions,
 } from "../../controllers/PurchaseRequest/pengajuan.controller.js";
 
 const router = Router();
 
 // ── Master / lookup ──
 router.get("/satuan",      requireAuth, getSatuan);
+router.get("/name-suggestions", requireAuth, getNameSuggestions);
 router.get("/companies",   requireAuth, getCompanies);
 router.get("/outlets",     requireAuth, getOutlets);
 router.get("/vendors",     requireAuth, getVendors);
@@ -27,6 +28,8 @@ router.get("/departments", requireAuth, getDepartments);
 router.get("/periods",         requireAuth, getPeriods);
 router.get("/classifications", requireAuth, getClassifications);
 router.post("/classifications", requireAuth, createClassification);
+router.get("/classification-items", requireAuth, getPaymentClassificationItems); // item turunan (WMS) untuk form bayar
+router.get("/inventory-items", requireAuth, getInventoryItemOptions); // semua item + induk klasifikasi (GA & form bayar)
 router.get("/employee-options", requireAuth, getEmployeeOptions);
 
 // ── Dashboard & list ──

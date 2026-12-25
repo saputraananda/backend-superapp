@@ -1,4 +1,6 @@
-import { safeMyWaschenQuery, safeQuery } from "../../../db/pool.js";
+import { safeMyWaschenQuery, safeQuery, myWaschenPool } from "../../../db/pool.js";
+import { setOutletStock, moveOutletStock } from "../../Warehouse/utils/outletStock.js";
+import { notifyStockChanged } from "../../Warehouse/utils/notifyStock.js";
 import { isBomAutoEnabled, hideBomLogSql } from "../utils/bomSwitch.js";
 
 function todayWibISO() {
@@ -361,31 +363,36 @@ export const assignItemToOutlet = async (req, res) => {
       [outletId, itemId]
     );
 
+    // Model WMS: angka awal dicatat sebagai SO Management (set stok terkini), tanpa stok awal periode
     let stockId;
     if (exist.length) {
       stockId = exist[0].id;
       await safeMyWaschenQuery(
-        `UPDATE tr_inventory_stock
-         SET qty_opening = ?, qty_current = ?, min_stock = ?, par_stock = ?, is_active = 1, updated_at = NOW()
-         WHERE id = ?`,
-        [qtyCurrent, qtyCurrent, minStock, parStock, stockId]
+        `UPDATE tr_inventory_stock SET min_stock = ?, par_stock = ?, is_active = 1, updated_at = NOW() WHERE id = ?`,
+        [minStock, parStock, stockId]
       );
     } else {
       const [ins] = await safeMyWaschenQuery(
         `INSERT INTO tr_inventory_stock (outlet_id, item_id, qty_opening, qty_current, min_stock, par_stock)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [outletId, itemId, qtyCurrent, qtyCurrent, minStock, parStock]
+         VALUES (?, ?, 0, 0, ?, ?)`,
+        [outletId, itemId, minStock, parStock]
       );
       stockId = ins.insertId;
     }
 
-    if (qtyCurrent > 0) {
-      await safeMyWaschenQuery(
-        `INSERT INTO tr_inventory_log
-           (outlet_id, item_id, stock_id, movement_type, qty, qty_before, qty_after, employee_id, reference_type, notes)
-         VALUES (?, ?, ?, 'In', ?, 0, ?, ?, 'manual', ?)`,
-        [outletId, itemId, stockId, qtyCurrent, qtyCurrent, employeeId, notes]
-      );
+    if (qtyCurrent > 0 || exist.length) {
+      const conn = await myWaschenPool.getConnection();
+      try {
+        await conn.beginTransaction();
+        await setOutletStock(conn, { outletId, itemId, qty: qtyCurrent, employeeId, source: "management", notes });
+        await conn.commit();
+      } catch (e) {
+        await conn.rollback().catch(() => {});
+        throw e;
+      } finally {
+        conn.release();
+      }
+      notifyStockChanged([outletId], "stock");
     }
 
     res.status(201).json({
@@ -425,97 +432,58 @@ export const updateOutletStock = async (req, res) => {
   }
 };
 
-/** POST /waschen/inventory/stock/:id/adjust */
+/**
+ * POST /waschen/inventory/stock/:id/adjust — model WMS (Tahap 5)
+ *   Adjust + setQty = SO Management · In / Out = koreksi (+/−) stok terkini, masuk kolom Stock In laporan
+ */
 export const adjustOutletStock = async (req, res) => {
+  const movementType = String(req.body?.movementType || "Adjust").trim();
+  const qtyRaw = num(req.body?.qty, NaN);
+  const employeeId = req.body?.employeeId
+    ? Number(req.body.employeeId)
+    : req.session?.employeeId ? Number(req.session.employeeId) : null;
+  const notes = String(req.body?.notes || "").trim() || null;
+  const setQty = req.body?.setQty !== undefined && req.body?.setQty !== null ? num(req.body.setQty) : null;
+
+  if (!["In", "Out", "Adjust"].includes(movementType)) {
+    return res.status(400).json({ success: false, message: "movementType harus In / Out / Adjust" });
+  }
+  if (!employeeId) return res.status(400).json({ success: false, message: "Petugas wajib dipilih" });
+  const isSet = movementType === "Adjust";
+  const target = isSet ? (setQty !== null ? setQty : qtyRaw) : qtyRaw;
+  if (!Number.isFinite(target) || target < 0 || (!isSet && target <= 0)) {
+    return res.status(400).json({ success: false, message: isSet ? "Angka stok tidak valid" : "qty harus angka positif" });
+  }
+  const [rows] = await safeMyWaschenQuery("SELECT * FROM tr_inventory_stock WHERE id = ?", [req.params.id]);
+  if (!rows.length) return res.status(404).json({ success: false, message: "Stok outlet tidak ditemukan" });
+  const [emp] = await safeQuery("SELECT employee_id FROM mst_employee WHERE employee_id = ? LIMIT 1", [employeeId]);
+  if (!emp.length) return res.status(404).json({ success: false, message: "Karyawan (mst_employee) tidak ditemukan" });
+
+  const stock = rows[0];
+  const conn = await myWaschenPool.getConnection();
   try {
-    const { id } = req.params;
-    const movementType = String(req.body?.movementType || "Adjust").trim();
-    const qtyRaw = num(req.body?.qty, NaN);
-    const employeeId = req.body?.employeeId
-      ? Number(req.body.employeeId)
-      : req.session?.employeeId
-        ? Number(req.session.employeeId)
-        : null;
-    const notes = String(req.body?.notes || "").trim() || null;
-    const setQty = req.body?.setQty !== undefined && req.body?.setQty !== null ? num(req.body.setQty) : null;
-
-    if (!["In", "Out", "Adjust"].includes(movementType)) {
-      return res.status(400).json({ success: false, message: "movementType harus In / Out / Adjust" });
-    }
-    if (!employeeId) {
-      return res.status(400).json({ success: false, message: "Petugas wajib dipilih" });
-    }
-
-    const [rows] = await safeMyWaschenQuery("SELECT * FROM tr_inventory_stock WHERE id = ?", [id]);
-    if (!rows.length) {
-      return res.status(404).json({ success: false, message: "Stok outlet tidak ditemukan" });
-    }
-    const stock = rows[0];
-    const before = num(stock.qty_current);
-    const openingBefore = num(stock.qty_opening);
-
-    const [actualRows] = await safeMyWaschenQuery(
-      `SELECT COALESCE(SUM(qty_used), 0) AS total
-       FROM tr_stock_opname
-       WHERE outlet_id = ? AND item_id = ?
-         AND (? IS NULL OR usage_date >= ?)`,
-      [stock.outlet_id, stock.item_id, stock.period_start, stock.period_start]
-    );
-    const actualQty = num(actualRows[0]?.total);
-
-    let newOpening = openingBefore;
-    let after = before;
-    let loggedQty = 0;
-    let type = movementType;
-
-    if (movementType === "Adjust" && setQty !== null) {
-      after = Math.max(0, setQty);
-      newOpening = Math.max(0, after + actualQty);
-      loggedQty = Math.abs(newOpening - openingBefore);
-      type = newOpening >= openingBefore ? "In" : "Out";
-      if (after === before) type = "Adjust";
-    } else {
-      if (!Number.isFinite(qtyRaw) || qtyRaw <= 0) {
-        return res.status(400).json({ success: false, message: "qty harus angka positif" });
-      }
-      loggedQty = qtyRaw;
-      if (movementType === "In") {
-        newOpening = openingBefore + qtyRaw;
-        after = Math.max(0, newOpening - actualQty);
-      } else if (movementType === "Out") {
-        newOpening = Math.max(0, openingBefore - qtyRaw);
-        after = Math.max(0, newOpening - actualQty);
-      } else {
-        newOpening = qtyRaw;
-        after = Math.max(0, newOpening - actualQty);
-      }
-    }
-
-    const emp = await assertEmployee(employeeId);
-    if (!emp) {
-      return res.status(404).json({ success: false, message: "Karyawan (mst_employee) tidak ditemukan" });
-    }
-
-    await safeMyWaschenQuery(
-      "UPDATE tr_inventory_stock SET qty_opening = ?, qty_current = ?, updated_at = NOW() WHERE id = ?",
-      [newOpening, after, id]
-    );
-
-    await safeMyWaschenQuery(
-      `INSERT INTO tr_inventory_log
-         (outlet_id, item_id, stock_id, movement_type, qty, qty_before, qty_after, employee_id, reference_type, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?)`,
-      [stock.outlet_id, stock.item_id, stock.id, type, loggedQty, before, after, employeeId, notes]
-    );
-
+    await conn.beginTransaction();
+    const r = isSet
+      ? await setOutletStock(conn, {
+          outletId: stock.outlet_id, itemId: stock.item_id, qty: target, employeeId, source: "management", notes,
+        })
+      : await moveOutletStock(conn, {
+          outletId: stock.outlet_id, itemId: stock.item_id, qty: target, direction: movementType, employeeId,
+          referenceType: "koreksi", notes,
+        });
+    await conn.commit();
+    notifyStockChanged([stock.outlet_id], "stock");
     res.json({
       success: true,
       message: "Stok diperbarui",
-      data: { stockId: Number(id), qtyBefore: before, qtyAfter: after, movementType: type },
+      data: { stockId: Number(req.params.id), qtyBefore: r.qtyBefore, qtyAfter: r.qtyAfter, movementType },
     });
   } catch (err) {
+    await conn.rollback().catch(() => {});
     console.error("adjustOutletStock error:", err);
     res.status(500).json({ success: false, message: err.message });
+  } finally {
+    conn.release();
   }
 };
 
