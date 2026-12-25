@@ -1,8 +1,18 @@
-import { cleanoxPool } from "../../db/pool.js";
+import { cleanoxPool, myWaschenPool } from "../../db/pool.js";
 import ExcelJS from "exceljs";
 import { combineWorkerKpi, KPI_TARGET_HOURS } from "./utils/kpiOverall.js";
 
-const TRANSAKSI_TABLE = "tr_rekap_transaksi_reguler_waschen";
+// Kolom tabel baru disamakan dengan nama kolom rekap lama, supaya query dan hitungan di bawah tetap
+const WASCHEN_ITEMS_SQL = `(
+  SELECT c.id, c.order_no AS no_nota, COALESCE(o.full_name, c.outlet_name) COLLATE utf8mb4_unicode_ci AS outlet,
+         c.customer_name AS customer_nama, c.service_name AS nama_item, c.qty AS jumlah, c.unit AS satuan_item,
+         c.subtotal AS total_tagihan, c.pickup_by, c.pickup_at, c.cuci_jemur_by, c.cuci_jemur_at, c.cuci_jemur_deadline_at,
+         c.packing_by, c.packing_at, c.pengantaran_by, c.pengantaran_at, c.status,
+         c.received_at AS tgl_terima, t.estimated_finished_at AS tgl_selesai
+    FROM tr_cleanox_by_waschen c
+    LEFT JOIN mst_outlet o ON o.id = c.outlet_id
+    LEFT JOIN tr_transaction t ON t.id = c.transaction_id
+) AS item`;
 
 /* ── Helpers ────────────────────────────────────────────── */
 const parseJson = (v) => {
@@ -176,12 +186,10 @@ async function buildWaschenKpiSummary({ dateStart, dateEnd, dateField = "tgl_ter
 
   const baseWhere = `
     DATE(${dateFieldSafe}) BETWEEN DATE(?) AND DATE(?)
-    AND (LOWER(COALESCE(nama_item,'')) LIKE '%cleanox%'
-      OR LOWER(COALESCE(nama_item,'')) LIKE '%karpet%')
     ${outletWhere}
   `;
 
-  const [rows] = await cleanoxPool.query(
+  const [rows] = await myWaschenPool.query(
     `SELECT
        id, no_nota, nama_item, jumlah, satuan_item,
        COALESCE(total_tagihan, 0) AS total_tagihan,
@@ -190,7 +198,7 @@ async function buildWaschenKpiSummary({ dateStart, dateEnd, dateField = "tgl_ter
        packing_by, packing_at,
        pengantaran_by, pengantaran_at,
        tgl_selesai
-     FROM ${TRANSAKSI_TABLE}
+     FROM ${WASCHEN_ITEMS_SQL}
      WHERE ${baseWhere}`,
     [dateStart, dateEnd, ...outletParams]
   );
@@ -339,13 +347,6 @@ async function buildWaschenKpiSummary({ dateStart, dateEnd, dateField = "tgl_ter
   ].filter(a => a.sample_count > 0);
 
   // 3) Top services
-  const notaItemCount = {};
-  for (const r of rows) {
-    const notaKey = String(r.no_nota || "").trim();
-    if (!notaKey) continue;
-    notaItemCount[notaKey] = (notaItemCount[notaKey] || 0) + 1;
-  }
-
   const topServiceMap = new Map();
   const ensureService = (serviceName) => {
     if (!topServiceMap.has(serviceName)) {
@@ -366,11 +367,7 @@ async function buildWaschenKpiSummary({ dateStart, dateEnd, dateField = "tgl_ter
     svc.volume += 1;
 
     const rowRevenue = Number(r.total_tagihan || 0);
-    if (Number.isFinite(rowRevenue)) {
-      const notaKey = String(r.no_nota || "").trim();
-      const divisor = notaKey ? (notaItemCount[notaKey] || 1) : 1;
-      svc.revenue += rowRevenue / Math.max(1, divisor);
-    }
+    if (Number.isFinite(rowRevenue)) svc.revenue += rowRevenue;
 
     const cycle = diffHours(r.pickup_at, r.pengantaran_at);
     if (cycle !== null) {
@@ -508,7 +505,7 @@ export const getKpiDetail = async (req, res) => {
   const dateFieldSafe = date_field === "tgl_selesai" ? "tgl_selesai" : "tgl_terima";
 
   try {
-    const [rows] = await cleanoxPool.query(
+    const [rows] = await myWaschenPool.query(
       `SELECT
          id, no_nota, outlet, customer_nama, nama_item, jumlah, satuan_item,
          pickup_by, pickup_at,
@@ -516,10 +513,8 @@ export const getKpiDetail = async (req, res) => {
          packing_by, packing_at,
          pengantaran_by, pengantaran_at,
          status, tgl_terima, tgl_selesai
-       FROM ${TRANSAKSI_TABLE}
+       FROM ${WASCHEN_ITEMS_SQL}
        WHERE DATE(${dateFieldSafe}) BETWEEN DATE(?) AND DATE(?)
-         AND (LOWER(COALESCE(nama_item,'')) LIKE '%cleanox%'
-           OR LOWER(COALESCE(nama_item,'')) LIKE '%karpet%')
          AND (
            JSON_CONTAINS(pickup_by,      JSON_QUOTE(?)) = 1
         OR JSON_CONTAINS(cuci_jemur_by,  JSON_QUOTE(?)) = 1
@@ -609,7 +604,7 @@ export const getKpiDetail = async (req, res) => {
 /* ── Available Periods ───────────────────────────────────── */
 export const getAvailablePeriods = async (req, res) => {
   try {
-    const [rows] = await cleanoxPool.query(
+    const [rows] = await myWaschenPool.query(
       `SELECT DISTINCT
          CASE
            WHEN DAY(tgl_terima) >= 26 THEN
@@ -621,10 +616,8 @@ export const getAvailablePeriods = async (req, res) => {
              CASE WHEN MONTH(tgl_terima) = 12 THEN 1 ELSE MONTH(tgl_terima) + 1 END
            ELSE MONTH(tgl_terima)
          END AS mo
-       FROM ${TRANSAKSI_TABLE}
+       FROM ${WASCHEN_ITEMS_SQL}
        WHERE tgl_terima IS NOT NULL
-         AND (LOWER(COALESCE(nama_item,'')) LIKE '%cleanox%'
-           OR LOWER(COALESCE(nama_item,'')) LIKE '%karpet%')
        ORDER BY yr DESC, mo DESC`
     );
 
@@ -670,11 +663,9 @@ export const getAvailablePeriods = async (req, res) => {
 /* ── Get Outlets — distinct outlets from transaksi ─────── */
 export const getKpiOutlets = async (_req, res) => {
   try {
-    const [rows] = await cleanoxPool.query(
-      `SELECT DISTINCT outlet FROM ${TRANSAKSI_TABLE}
+    const [rows] = await myWaschenPool.query(
+      `SELECT DISTINCT outlet FROM ${WASCHEN_ITEMS_SQL}
        WHERE outlet IS NOT NULL AND outlet != ''
-         AND (LOWER(COALESCE(nama_item,'')) LIKE '%cleanox%'
-           OR LOWER(COALESCE(nama_item,'')) LIKE '%karpet%')
        ORDER BY outlet ASC`
     );
     const outlets = rows.map((r) => r.outlet);
@@ -721,13 +712,11 @@ export const getSlaItems = async (req, res) => {
   };
 
   try {
-    const [rows] = await cleanoxPool.query(
+    const [rows] = await myWaschenPool.query(
       `SELECT id, no_nota, outlet, customer_nama, nama_item, jumlah, satuan_item,
               tgl_terima, tgl_selesai, pengantaran_at, cuci_jemur_deadline_at, status
-       FROM ${TRANSAKSI_TABLE}
+       FROM ${WASCHEN_ITEMS_SQL}
        WHERE DATE(${dateFieldSafe}) BETWEEN DATE(?) AND DATE(?)
-         AND (LOWER(COALESCE(nama_item,'')) LIKE '%cleanox%'
-           OR LOWER(COALESCE(nama_item,'')) LIKE '%karpet%')
          ${outletWhere}
          AND ${categoryConditions[category]}
        ORDER BY cuci_jemur_deadline_at ASC, tgl_terima ASC
@@ -828,13 +817,11 @@ export const exportSlaItems = async (_req, res) => {
   };
 
   try {
-    const [rows] = await cleanoxPool.query(
+    const [rows] = await myWaschenPool.query(
       `SELECT id, no_nota, outlet, customer_nama, nama_item, jumlah, satuan_item,
               tgl_terima, tgl_selesai, pengantaran_at, status
-       FROM ${TRANSAKSI_TABLE}
+       FROM ${WASCHEN_ITEMS_SQL}
        WHERE DATE(${dateFieldSafe}) BETWEEN DATE(?) AND DATE(?)
-         AND (LOWER(COALESCE(nama_item,'')) LIKE '%cleanox%'
-           OR LOWER(COALESCE(nama_item,'')) LIKE '%karpet%')
          ${outletWhere}
          AND ${categoryConditions[category]}
        ORDER BY tgl_terima ASC
@@ -1903,7 +1890,7 @@ export const exportKpiExcel = async (req, res) => {
       const outletWhere = outlet ? "AND outlet = ?" : "";
       const outletParams = outlet ? [outlet] : [];
 
-      const [rows] = await cleanoxPool.query(
+      const [rows] = await myWaschenPool.query(
         `SELECT
            id, no_nota, outlet, customer_nama, nama_item, jumlah, satuan_item,
            COALESCE(total_tagihan, 0) AS total_tagihan,
@@ -1912,10 +1899,8 @@ export const exportKpiExcel = async (req, res) => {
            packing_by, packing_at,
            pengantaran_by, pengantaran_at,
            status, tgl_terima, tgl_selesai
-         FROM ${TRANSAKSI_TABLE}
+         FROM ${WASCHEN_ITEMS_SQL}
          WHERE DATE(${dateFieldSafe}) BETWEEN DATE(?) AND DATE(?)
-           AND (LOWER(COALESCE(nama_item,'')) LIKE '%cleanox%'
-             OR LOWER(COALESCE(nama_item,'')) LIKE '%karpet%')
            ${outletWhere}
          ORDER BY tgl_terima DESC`,
         [date_start, date_end, ...outletParams]
