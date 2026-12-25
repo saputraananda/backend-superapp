@@ -13,11 +13,28 @@ import { notifyWaschenRealtime } from "../../../utils/notifyWaschenRealtime.js";
  * MEMORY — LEMBUR Alsa HRIS (pantau + ACC/reject + detail pengerjaan)
  * =============================================================================
  * - Karyawan Start/Close di mobile → status 'berlangsung' lalu 'pengajuan'
- * - ACC/reject/hapus hanya untuk 'pengajuan' (bukan saat masih berlangsung)
+ * - ACC 2 tahap: leader (Mobile) → 'disetujui_leader' (kolom leader_*),
+ *   Alsa → 'disetujui' (kolom reviewed_*). Alsa boleh ACC/Tolak dari
+ *   'pengajuan' maupun 'disetujui_leader'. Payroll hanya hitung 'disetujui'.
+ * - Hapus hanya untuk 'pengajuan' (bukan saat masih berlangsung)
  * - Filter style sama Perizinan/Kasbon (cutoff 26–25, outlet, role, status, search)
  * - Detail: item/nota di jendela start_at–end_at
  * =============================================================================
  */
+
+const REVIEWABLE = ["pengajuan", "disetujui_leader"];
+
+/** Penyetuju Alsa dari sesi login (employeeId → nama lengkap, cadangan username). */
+const getReviewer = async (req) => {
+  const s = req.session || {};
+  const employeeId = Number(s.employeeId) || null;
+  let name = null;
+  if (employeeId) {
+    const map = await getEmployeeNameMap([employeeId]);
+    name = map.get(employeeId)?.full_name || null;
+  }
+  return { employeeId, name: name || s.userName || s.userEmail || "Admin Alsa" };
+};
 
 const toTime = (v) => (v ? String(v).slice(0, 8) : null);
 const toDateTime = (v) => {
@@ -32,6 +49,8 @@ const mapOt = (r, empMap) => ({
   start_time: toTime(r.start_time),
   end_time: toTime(r.end_time),
   start_at: toDateTime(r.start_at),
+  leader_reviewed_at: toDateTime(r.leader_reviewed_at),
+  reviewed_at: toDateTime(r.reviewed_at),
   end_at: toDateTime(r.end_at),
   is_active: r.status === "berlangsung",
   employee_name: empMap.get(Number(r.employee_id))?.full_name || r.employee_name || `#${r.employee_id}`,
@@ -120,7 +139,7 @@ export const getOvertimeList = async (req, res) => {
       return res.json({
         success: true,
         data: [],
-        summary: { total: 0, berlangsung: 0, pengajuan: 0, disetujui: 0, ditolak: 0, dibatalkan: 0 },
+        summary: { total: 0, berlangsung: 0, pengajuan: 0, disetujui_leader: 0, disetujui: 0, ditolak: 0, dibatalkan: 0 },
       });
     }
 
@@ -171,6 +190,7 @@ export const getOvertimeList = async (req, res) => {
       total: items.length,
       berlangsung: items.filter((r) => r.status === "berlangsung").length,
       pengajuan: items.filter((r) => r.status === "pengajuan").length,
+      disetujui_leader: items.filter((r) => r.status === "disetujui_leader").length,
       disetujui: items.filter((r) => r.status === "disetujui").length,
       ditolak: items.filter((r) => r.status === "ditolak").length,
       dibatalkan: items.filter((r) => r.status === "dibatalkan").length,
@@ -280,8 +300,7 @@ export const approveOvertime = async (req, res) => {
   try {
     const id = Number(req.params.id);
     const note = String(req.body.approval_note || req.body.note || "").trim() || null;
-    const reviewerName =
-      req.user?.full_name || req.user?.name || req.user?.email || "Admin Alsa";
+    const reviewer = await getReviewer(req);
 
     const [rows] = await safeMyWaschenQuery(`SELECT * FROM tr_overtime WHERE id = ? LIMIT 1`, [id]);
     const ot = rows?.[0];
@@ -292,8 +311,8 @@ export const approveOvertime = async (req, res) => {
         message: "Sesi masih berlangsung — karyawan harus close lembur dulu",
       });
     }
-    if (ot.status !== "pengajuan") {
-      return res.status(403).json({ success: false, message: "Hanya status pengajuan yang dapat disetujui" });
+    if (!REVIEWABLE.includes(ot.status)) {
+      return res.status(403).json({ success: false, message: "Hanya status Pengajuan / Disetujui Leader yang dapat disetujui" });
     }
 
     await safeMyWaschenQuery(
@@ -306,7 +325,7 @@ export const approveOvertime = async (req, res) => {
          reviewed_at = NOW(),
          updated_at = NOW()
        WHERE id = ?`,
-      [note, req.user?.employee_id || null, reviewerName, id],
+      [note, reviewer.employeeId, reviewer.name, id],
     );
     await reconcileOnApprove(id);
     await notifyWaschenRealtime({
@@ -328,8 +347,7 @@ export const rejectOvertime = async (req, res) => {
     if (note.length < 3) {
       return res.status(422).json({ success: false, message: "Alasan penolakan wajib diisi" });
     }
-    const reviewerName =
-      req.user?.full_name || req.user?.name || req.user?.email || "Admin Alsa";
+    const reviewer = await getReviewer(req);
 
     const [rows] = await safeMyWaschenQuery(`SELECT * FROM tr_overtime WHERE id = ? LIMIT 1`, [id]);
     const ot = rows?.[0];
@@ -340,8 +358,8 @@ export const rejectOvertime = async (req, res) => {
         message: "Sesi masih berlangsung — karyawan harus close lembur dulu",
       });
     }
-    if (ot.status !== "pengajuan") {
-      return res.status(403).json({ success: false, message: "Hanya status pengajuan yang dapat ditolak" });
+    if (!REVIEWABLE.includes(ot.status)) {
+      return res.status(403).json({ success: false, message: "Hanya status Pengajuan / Disetujui Leader yang dapat ditolak" });
     }
 
     await safeMyWaschenQuery(
@@ -354,7 +372,7 @@ export const rejectOvertime = async (req, res) => {
          reviewed_at = NOW(),
          updated_at = NOW()
        WHERE id = ?`,
-      [note, req.user?.employee_id || null, reviewerName, id],
+      [note, reviewer.employeeId, reviewer.name, id],
     );
     await reconcileOnReject(id);
     await notifyWaschenRealtime({
