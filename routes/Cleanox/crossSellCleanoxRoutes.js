@@ -14,9 +14,13 @@ import {
   deleteRecommendation,
   exportCustomerToPos,
   getKpiSummary,
+  getOutlets,
 } from "../../controllers/Cleanox/crossSellCleanoxController.js";
 
 const router = express.Router();
+
+// Daftar cabang dari database
+router.get("/outlets", getOutlets);
 
 // Master Staff Waschen
 router.get("/staff", getStaffList);

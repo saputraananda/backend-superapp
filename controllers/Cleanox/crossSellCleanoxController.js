@@ -1,4 +1,4 @@
-import { safeCleanoxQuery } from "../../db/pool.js";
+import { safeCleanoxQuery, safeMyWaschenQuery } from "../../db/pool.js";
 import { currentCutoffPeriod, cutoffRange } from "../MyWaschen/utils/cutoffHelpers.js";
 import { normalizePhoneNumber, phoneSearchTerms } from "./utils/normalizePhoneNumber.js";
 
@@ -15,6 +15,23 @@ export const OUTLET_MAPPING = {
 export const normalizeOutletCode = (outletName) => {
   if (!outletName) return null;
   return OUTLET_MAPPING[outletName] || String(outletName).toLowerCase().replace(/\s+/g, "_");
+};
+
+// Data cross-sell lama tersimpan dengan nama yang berbeda dari mst_outlet
+const LEGACY_OUTLET_NAMES = { Legenda: "Legenda Wisata" };
+
+async function loadOutletNames() {
+  const [rows] = await safeMyWaschenQuery("SELECT name FROM mst_outlet WHERE is_active = 1 AND is_event = 0 ORDER BY id");
+  return rows.map(({ name }) => LEGACY_OUTLET_NAMES[name] || name);
+}
+
+export const getOutlets = async (req, res) => {
+  try {
+    return res.json({ outlets: await loadOutletNames() });
+  } catch (err) {
+    console.error("[crossSell/getOutlets]", err.message);
+    return res.status(500).json({ message: "Gagal mengambil daftar cabang", error: err.message });
+  }
 };
 
 // Data lama masih ada yang berawalan 62, jadi nomor 0... dicocokkan dengan dua bentuk.
@@ -616,9 +633,7 @@ export const getKpiSummary = async (req, res) => {
       });
     }
 
-    // Cabang-cabang standar
-    const standardOutlets = ["Sentra Eropa", "Legenda", "Raffles Hills", "Citra Gran", "Canadian"];
-    const outletKpiList = standardOutlets.map((outletName) => {
+    const outletKpiList = (await loadOutletNames()).map((outletName) => {
       const activeStaffInOutlet = allStaff.filter((s) => s.outlet === outletName);
       const staffReachedInOutlet = staffKpiList.filter((s) => s.outlet === outletName && s.is_reached);
       const recStats = outletRecMap.get(outletName) || { rekomendasi: 0, closing: 0 };
