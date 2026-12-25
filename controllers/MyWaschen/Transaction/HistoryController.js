@@ -578,6 +578,51 @@ export const getTransactionMemberInfo = async (req, res) => {
   }
 };
 
+const parseJsonList = (raw) => {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw;
+  try { const v = JSON.parse(raw); return Array.isArray(v) ? v : []; } catch { return []; }
+};
+
+/**
+ * Riwayat Distribusi Nota per item (tr_item_distribution, ditulis POS): pengirim, pembawa, penerima,
+ * QC penerimaan, hold. Tabel belum ada (prod belum migrasi) → kosong.
+ */
+async function loadItemDistributions(transactionId) {
+  const byDetail = {};
+  try {
+    const [rows] = await myWaschenPool.query(
+      `SELECT ds.id, ds.transaction_detail_id, ds.status, ds.purpose,
+              ds.from_outlet_id, COALESCE(fo.full_name, fo.name) AS from_outlet_name,
+              ds.to_outlet_id, COALESCE(tto.full_name, tto.name) AS to_outlet_name,
+              ds.item_status_at_send, ds.sent_at, ds.sent_by_name, ds.carried_by_name,
+              ds.received_at, ds.received_by_name, ds.receive_mode, ds.kg_received, ds.bags_json,
+              ds.qc_status, ds.qc_notes, ds.photos_json,
+              ds.hold_status, ds.hold_resolved_at, ds.hold_resolved_by_name, ds.hold_note,
+              ds.cancelled_at, ds.cancelled_by_name
+       FROM tr_item_distribution ds
+       LEFT JOIN mst_outlet fo ON fo.id = ds.from_outlet_id
+       LEFT JOIN mst_outlet tto ON tto.id = ds.to_outlet_id
+       WHERE ds.transaction_id = ?
+       ORDER BY ds.transaction_detail_id ASC, ds.id ASC`,
+      [transactionId]
+    );
+    for (const r of rows) {
+      const bags = parseJsonList(r.bags_json);
+      (byDetail[r.transaction_detail_id] ||= []).push({
+        ...r,
+        bags_json: undefined,
+        photos_json: undefined,
+        pcs_received: bags.reduce((sum, b) => sum + (Number(b.qty_pcs) || 0), 0) || null,
+        photos: parseJsonList(r.photos_json).map(posFileUrl).filter(Boolean),
+      });
+    }
+  } catch (err) {
+    if (err?.code !== "ER_NO_SUCH_TABLE") throw err;
+  }
+  return byDetail;
+}
+
 /** GET /waschen/transactions/:id */
 export const getTransactionById = async (req, res) => {
   try {
@@ -765,12 +810,15 @@ export const getTransactionById = async (req, res) => {
     const smartlinkByDetail = groupSmartlinkWork(details, smartlinkRows, (eid) => empMap[eid] || null);
     const byTime = (a, b) => new Date(a.completed_at || 0) - new Date(b.completed_at || 0);
     const photosByDetail = await loadItemPhotos((sql, params) => myWaschenPool.query(sql, params), details);
+    const distByDetail = await loadItemDistributions(row.id);
     const items = details.map((d) => ({
       ...d,
       photos: photosByDetail[d.id] || [],
       workers: [...(smartlinkByDetail[d.id] || []), ...(progressByDetail[d.id] || [])].sort(byTime),
       bag_history: Object.values(bagsByDetail[d.id] || {}),
       kg_items: kgByDetail[d.id] || [],
+      // Distribusi Nota (POS): riwayat kirim → terima antar outlet
+      distributions: distByDetail[d.id] || [],
       // Distribusi Drop Point: siapa yang membagi item ke outlet produksi lain
       production_assigned_by_name: d.production_assigned_by
         ? empMap[d.production_assigned_by] || `Karyawan #${d.production_assigned_by}`
