@@ -805,9 +805,9 @@ export const getAttendanceDetail = async (req, res) => {
         const [cps] = await safeMyWaschenQuery(
           `SELECT cleanliness_photo_id, uploaded_by_name, photo_path, photo_name, taken_at, photo_session, role_code
            FROM tr_attendance_cleanliness_photo
-           WHERE outlet_id = ? AND role_code = ? AND work_date = ?
+           WHERE attendance_id = ? OR (outlet_id = ? AND role_code = ? AND work_date = ?)
            ORDER BY taken_at DESC`,
-          [att.outlet_id, roleCode, workDate],
+          [att.attendance_id, att.outlet_id, roleCode, workDate],
         );
         cleanlinessPhotos = cps.map((p) => ({
           id: p.cleanliness_photo_id,
@@ -911,9 +911,12 @@ export const getCleanlinessList = async (req, res) => {
       throw err;
     }
 
+    // Foto bisa tercatat di lokasi non-outlet (Head Office / IKM) — kirim namanya untuk tampilan.
+    const locationMap = await getAbsenLocationMap(rows.map((p) => p.outlet_id));
     const data = rows.map((p) => ({
       cleanliness_photo_id: p.cleanliness_photo_id,
       outlet_id: p.outlet_id,
+      location_name: locationMap.get(Number(p.outlet_id))?.name || null,
       work_date: toISODate(p.work_date),
       role_code: p.role_code,
       uploaded_by_employee_id: p.uploaded_by_employee_id,
