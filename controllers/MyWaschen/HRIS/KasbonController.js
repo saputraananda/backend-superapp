@@ -404,6 +404,35 @@ export const getKasbonById = async (req, res) => {
 
     const approved = Number(rows[0].amount_approved ?? rows[0].amount_requested) || 0;
 
+    const row = rows[0];
+    const isPending = row.status === "pengajuan" || row.status === "proses";
+    // Pengajuan yang belum diputus tidak ikut memotong sisa saldo yang ditampilkan
+    const [summary, [employees], [roles], [others]] = await Promise.all([
+      buildKasbonSummary(row.employee_id, isPending ? id : null),
+      safeQuery("SELECT employee_code FROM mst_employee WHERE employee_id = ? LIMIT 1", [row.employee_id]),
+      safeMyWaschenQuery(
+        `SELECT r.role, o.name AS outlet_name
+         FROM mst_role r
+         LEFT JOIN mst_outlet o ON o.id = r.outlet_id
+         WHERE r.employee_id = ?
+         ORDER BY r.id ASC LIMIT 1`,
+        [row.employee_id],
+      ),
+      safeMyWaschenQuery(
+        `SELECT k.id, k.type, k.status, k.submission_date,
+                COALESCE(k.amount_approved, k.amount_requested) AS amount,
+                SUM(p.status = 'belum') AS unpaid_terms,
+                SUM(CASE WHEN p.status = 'belum' THEN p.amount ELSE 0 END) AS unpaid_amount
+         FROM tr_kasbon k
+         LEFT JOIN tr_kasbon_payment p ON p.kasbon_id = k.id
+         WHERE k.employee_id = ? AND k.id <> ? AND k.status <> 'ditolak'
+         GROUP BY k.id
+         HAVING k.status IN ('pengajuan','proses') OR unpaid_terms > 0
+         ORDER BY k.submission_date DESC, k.id DESC`,
+        [row.employee_id, id],
+      ),
+    ]);
+
     return res.json({
 
       success: true,
@@ -421,6 +450,20 @@ export const getKasbonById = async (req, res) => {
           due_date: toISODate(p.due_date),
           payment_date: toISODate(p.payment_date),
           proof_url: buildKasbonProofUrl(req, p.proof_path),
+        })),
+
+        employee_code: employees[0]?.employee_code || null,
+        employee_role: roles[0]?.role || null,
+        outlet_name: roles[0]?.outlet_name || null,
+        balance: { limit: summary.limit, sisa: summary.sisa, has_salary: summary.hasSalary },
+        others: others.map((o) => ({
+          id: o.id,
+          type: o.type,
+          status: o.status,
+          submission_date: toISODate(o.submission_date),
+          amount: Number(o.amount) || 0,
+          unpaid_terms: Number(o.unpaid_terms) || 0,
+          unpaid_amount: Number(o.unpaid_amount) || 0,
         })),
 
         total_paid: totalPaid,
@@ -808,7 +851,7 @@ export const createOpeningBalance = async (req, res) => {
 
     if (!employeeId || (type !== "kasbon" && type !== "pinjaman")) {
 
-      return res.status(422).json({ success: false, message: "Karyawan dan jenis saldo awal wajib diisi" });
+      return res.status(422).json({ success: false, message: "Karyawan dan jenis wajib diisi" });
 
     }
 
@@ -824,7 +867,7 @@ export const createOpeningBalance = async (req, res) => {
 
     if (!amount || amount <= 0) {
 
-      return res.status(422).json({ success: false, message: "Saldo terakhir harus lebih dari 0" });
+      return res.status(422).json({ success: false, message: "Nominal harus lebih dari 0" });
 
     }
 
@@ -885,7 +928,7 @@ export const createOpeningBalance = async (req, res) => {
 
       const message = type === "pinjaman"
         ? `Cicilan bulan ini (Rp ${charge.toLocaleString("id-ID")}) melebihi sisa limit (Rp ${summary.sisa.toLocaleString("id-ID")}).`
-        : `Saldo terakhir melebihi sisa limit (Rp ${summary.sisa.toLocaleString("id-ID")}).`;
+        : `Nominal melebihi sisa limit (Rp ${summary.sisa.toLocaleString("id-ID")}).`;
 
       return res.status(422).json({ success: false, message });
 
@@ -979,7 +1022,7 @@ export const createOpeningBalance = async (req, res) => {
 
     await notifyWaschenRealtime({ domain: "kasbon", employeeId, action: "opening" });
 
-    return res.status(201).json({ success: true, message: "Saldo awal tersimpan", id: openingId });
+    return res.status(201).json({ success: true, message: `${type === "pinjaman" ? "Pinjaman" : "Kasbon"} berhasil ditambahkan`, id: openingId });
 
   } catch (err) {
 
