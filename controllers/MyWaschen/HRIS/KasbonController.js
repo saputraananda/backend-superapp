@@ -9,7 +9,7 @@ import { buildKasbonProofUrl } from "./hrisAssetHelpers.js";
 import { notifyWaschenRealtime } from "../../../utils/notifyWaschenRealtime.js";
 
 import { uploadKasbonPaymentProof, deleteWaschenMobileUpload } from "../utils/waschenMobileUpload.js";
-import { buildKasbonSummary, currentCutoff, getEmployeeSalary, insertSchedule, splitInstallments } from "./kasbonLimit.js";
+import { billingMonthOf, buildKasbonSummary, currentCutoff, getEmployeeSalary, insertSchedule, splitInstallments } from "./kasbonLimit.js";
 
 
 
@@ -498,7 +498,7 @@ export const approveKasbon = async (req, res) => {
 
     const [rows] = await safeMyWaschenQuery(
 
-      `SELECT id, employee_id, type, status, amount_requested, tenor_count FROM tr_kasbon WHERE id = ? LIMIT 1`,
+      `SELECT id, employee_id, type, status, submission_date, amount_requested, tenor_count FROM tr_kasbon WHERE id = ? LIMIT 1`,
 
       [id],
 
@@ -536,7 +536,17 @@ export const approveKasbon = async (req, res) => {
 
     }
 
-    const tenor = row.type === "kasbon" ? 1 : Math.max(1, Number(row.tenor_count) || 1);
+    const submittedOn = toISODate(row.submission_date);
+
+    // Admin boleh mengubah jumlah termin pinjaman saat menyetujui; tidak dikirim = sesuai pengajuan.
+    const askedTenor = req.body.tenor_count;
+    const tenor = row.type === "kasbon" ? 1
+      : askedTenor != null && askedTenor !== "" ? Number(askedTenor)
+        : Math.max(1, Number(row.tenor_count) || 1);
+
+    if (!Number.isInteger(tenor) || tenor < 1 || tenor > 36) {
+      return res.status(422).json({ success: false, message: "Jumlah termin pinjaman harus 1 sampai 36" });
+    }
 
     const amounts = splitInstallments(approved, tenor);
 
@@ -593,6 +603,9 @@ export const approveKasbon = async (req, res) => {
         paymentMethod,
 
         actorName: actor.name,
+
+        // Tagihan ikut cutoff tanggal pengajuan, bukan tanggal disetujui.
+        billingMonth: submittedOn ? billingMonthOf(submittedOn) : null,
 
       }, q);
 
@@ -827,8 +840,22 @@ export const createOpeningBalance = async (req, res) => {
 
     if (!Number.isInteger(currentNo) || currentNo < 1 || currentNo > tenor) {
 
-      return res.status(422).json({ success: false, message: "Termin yang jatuh tempo sekarang harus di antara 1 dan jumlah termin" });
+      return res.status(422).json({ success: false, message: "Termin yang mulai ditagih harus di antara 1 dan jumlah termin" });
 
+    }
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(submissionDate) || Number.isNaN(Date.parse(submissionDate))) {
+      return res.status(422).json({ success: false, message: "Tanggal wajib diisi" });
+    }
+
+    // Mulai ditagih: default dari cutoff tanggal kasbon (bukan tanggal input), admin boleh memundurkan.
+    const defaultMonth = billingMonthOf(submissionDate);
+    const billingMonth = String(req.body.billing_month || "").trim() || defaultMonth;
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(billingMonth)) {
+      return res.status(422).json({ success: false, message: "Bulan mulai ditagih tidak valid" });
+    }
+    if (billingMonth < defaultMonth) {
+      return res.status(422).json({ success: false, message: "Bulan mulai ditagih tidak boleh sebelum periode tanggal kasbon" });
     }
 
     const emp = await getEmployeeSalary(employeeId);
@@ -845,7 +872,14 @@ export const createOpeningBalance = async (req, res) => {
 
     const amounts = splitInstallments(amount, tenor);
 
-    const charge = type === "pinjaman" ? amounts[currentNo - 1] : amount;
+    // Limit bulan ini hanya terpakai termin yang jatuh di cutoff berjalan (sama dengan reservedAmount).
+    // Mulai ditagih bulan depan / lusa: cicilan pertamanya tetap dicek. Bulan lewat = tunggakan, tidak menahan limit.
+    const cur = currentCutoff();
+    const [by, bm] = billingMonth.split("-").map(Number);
+    const monthsPassed = (cur.year - by) * 12 + (cur.month - bm);
+    const charge = type === "pinjaman"
+      ? amounts[currentNo - 1 + Math.max(0, monthsPassed)] || 0
+      : monthsPassed > 0 ? 0 : amount;
 
     if (charge > summary.sisa) {
 
@@ -855,10 +889,6 @@ export const createOpeningBalance = async (req, res) => {
 
       return res.status(422).json({ success: false, message });
 
-    }
-
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(submissionDate)) {
-      return res.status(422).json({ success: false, message: "Tanggal wajib diisi" });
     }
 
     const conn = await myWaschenPool.getConnection();
@@ -928,6 +958,8 @@ export const createOpeningBalance = async (req, res) => {
         actorName: actor.name,
 
         paidNote: purpose || null,
+
+        billingMonth,
 
       }, q);
 

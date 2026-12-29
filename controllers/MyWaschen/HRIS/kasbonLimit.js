@@ -38,6 +38,12 @@ export function cutoffEndOffset(offset, date = new Date()) {
   return `${shifted.y}-${pad(shifted.m)}-25`;
 }
 
+/** Bulan tagihan (YYYY-MM) dari tanggal YYYY-MM-DD: tgl 1–25 = bulan itu, 26 ke atas = bulan berikutnya. */
+export function billingMonthOf(ymd) {
+  const { year, month } = currentCutoff(new Date(`${ymd}T00:00:00Z`));
+  return `${year}-${pad(month)}`;
+}
+
 export function splitInstallments(total, tenor) {
   const n = Math.max(1, Math.floor(Number(tenor) || 1));
   const whole = Math.round(Number(total) || 0);
@@ -126,9 +132,11 @@ export async function buildKasbonSummary(employeeId, excludeId = null) {
   };
 }
 
-export async function insertSchedule({ kasbonId, amounts, currentIndex, paymentMethod, actorName, paidNote = null }, query = safeMyWaschenQuery) {
+/** billingMonth (YYYY-MM) = bulan jatuh tempo termin currentIndex; kosong = cutoff berjalan. */
+export async function insertSchedule({ kasbonId, amounts, currentIndex, paymentMethod, actorName, paidNote = null, billingMonth = null }, query = safeMyWaschenQuery) {
+  const base = billingMonth ? new Date(`${billingMonth}-01T00:00:00Z`) : new Date();
   for (let i = 0; i < amounts.length; i++) {
-    const due = cutoffEndOffset(i - currentIndex);
+    const due = cutoffEndOffset(i - currentIndex, base);
     const alreadyPaid = i < currentIndex;
     await query(
       `INSERT INTO tr_kasbon_payment
