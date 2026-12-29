@@ -9,6 +9,7 @@ import {
   getKasbonById,
   processKasbon,
   approveKasbon,
+  updateApprovedKasbon,
   rejectKasbon,
   deleteKasbon,
   addKasbonPayment,
@@ -53,6 +54,7 @@ router.get("/:id", getKasbonById);
 router.patch("/:id/process", processKasbon);
 router.patch("/:id/approve", approveKasbon);
 router.patch("/:id/reject", rejectKasbon);
+router.put("/:id", updateApprovedKasbon);
 router.delete("/:id", deleteKasbon);
 router.post("/:id/payments", addKasbonPayment);
 router.patch("/:id/payments/:paymentId/paid", uploadPaymentProof, markKasbonInstallmentPaid);
