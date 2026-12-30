@@ -6,6 +6,7 @@ import { CLEANOX_PAYMENT_PROOF_DIR } from "../../middleware/upload.js";
 import {
 	buildOmzetDateExpr,
 	buildPosOmzetDateExpr,
+	buildPerPaymentDateFilter,
 	isNonTunaiSummaryKategori,
 	isTunaiKategori,
 	mapKategori,
@@ -228,13 +229,7 @@ async function listUnifiedRiwayat({
 	let dateFilterSql;
 	let orderBySql;
 	if (perPaymentMode) {
-		const activePaymentsSql = `SELECT 1 FROM tr_transaction_payments p
-	          WHERE p.transaction_id = v.pos_transaction_id AND p.voided_at IS NULL`;
-		dateFilterSql = `(v.source_system = 'smartlink' AND (${omzetExpr}) >= ? AND (${omzetExpr}) <= ?)
-	        OR (v.source_system = 'pos' AND (
-	          EXISTS (${activePaymentsSql} AND p.paid_date >= ? AND p.paid_date <= ?)
-	          OR (NOT EXISTS (${activePaymentsSql}) AND (${omzetExpr}) >= ? AND (${omzetExpr}) <= ?)
-	        ))`;
+		dateFilterSql = buildPerPaymentDateFilter("v");
 		orderBySql = ` ORDER BY (${omzetExpr}) ASC, v.transaction_no ASC`;
 	} else if (dateBy === "settled") {
 		dateFilterSql = `v.payment_settled_date IS NOT NULL
@@ -383,7 +378,7 @@ function roundMoney(value) {
  * Pembayaran aktif POS per nota, urut tanggal bayar lalu id.
  * @returns {Map<number, Array<{ kategori: string, group: string, label: string|null, amount: number }>>}
  */
-async function loadPaymentGroupsByTransactionIds(ids) {
+export async function loadPaymentGroupsByTransactionIds(ids) {
 	const groupsByTx = new Map();
 	const uniqueIds = [...new Set(ids)];
 	if (uniqueIds.length === 0) return groupsByTx;

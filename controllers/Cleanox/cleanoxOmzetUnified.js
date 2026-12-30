@@ -17,6 +17,21 @@ export function buildPosOmzetDateExpr(alias = "t") {
 }
 
 /**
+ * Syarat tanggal "per pembayaran": nota POS lolos bila ada pembayaran aktif di rentang (tanpa pembayaran
+ * memakai tanggal omzet); Smartlink selalu memakai tanggal omzet. Parameter: start, end diulang 3 kali.
+ */
+export function buildPerPaymentDateFilter(alias = "v") {
+	const omzet = buildOmzetDateExpr(alias);
+	const activePaymentsSql = `SELECT 1 FROM tr_transaction_payments p
+	          WHERE p.transaction_id = ${alias}.pos_transaction_id AND p.voided_at IS NULL`;
+	return `(${alias}.source_system = 'smartlink' AND (${omzet}) >= ? AND (${omzet}) <= ?)
+	        OR (${alias}.source_system = 'pos' AND (
+	          EXISTS (${activePaymentsSql} AND p.paid_date >= ? AND p.paid_date <= ?)
+	          OR (NOT EXISTS (${activePaymentsSql}) AND (${omzet}) >= ? AND (${omzet}) <= ?)
+	        ))`;
+}
+
+/**
  * @param {{ serviceMode?: string, dateStart: string, dateEnd: string, alias?: string }} opts
  * @returns {{ sql: string, params: any[] }}
  */
@@ -27,11 +42,9 @@ export function buildUnifiedOmzetWhere({
 	alias = "v",
 } = {}) {
 	const a = alias;
-	const omzet = buildOmzetDateExpr(a);
-	const params = [dateStart, dateEnd];
+	const params = [dateStart, dateEnd, dateStart, dateEnd, dateStart, dateEnd];
 	let sql = `
-    (${omzet}) >= ?
-    AND (${omzet}) <= ?
+    (${buildPerPaymentDateFilter(a)})
     AND ${a}.payment_status IN ('lunas', 'dp')
     AND (
       ${a}.source_system = 'smartlink'
