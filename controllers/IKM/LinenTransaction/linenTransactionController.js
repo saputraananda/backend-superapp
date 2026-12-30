@@ -19,14 +19,14 @@ function parseKg(v) {
   return Number.isFinite(n) ? n : null;
 }
 
-// Kg ditagihkan = kg aktual + kg perjanjian RS.
+// Kg ditagihkan = kg aktual, minimal sebesar kg minimum (kg_agreement) RS per serah terima.
 // Kg aktual = kg valet, kecuali kg admin (opsional) lebih besar.
 // Kosong (null) selama kg aktual belum diisi.
 function computeKgTotal(row) {
   const kgs = [parseKg(row.total_kg_valet), parseKg(row.total_kg_admin)].filter((n) => n != null);
   if (!kgs.length) return null;
   const actual = Math.max(...kgs);
-  return actual + (parseKg(row.kg_agreement) ?? 0);
+  return Math.max(actual, parseKg(row.kg_agreement) ?? 0);
 }
 
 function parseExpress(v) {
@@ -350,7 +350,7 @@ export const getLinenTransactionById = async (req, res) => {
               tr.pickup_date AS original_pickup_date,
               tr.form_number AS original_form_number,
               tr.total_kg_valet, tr.is_express, h.kg_agreement,
-              CASE WHEN tr.total_kg_valet IS NULL THEN NULL ELSE tr.total_kg_valet + COALESCE(h.kg_agreement, 0) END AS kg_total
+              CASE WHEN tr.total_kg_valet IS NULL THEN NULL ELSE GREATEST(tr.total_kg_valet, COALESCE(h.kg_agreement, 0)) END AS kg_total
        FROM tr_kurang_kirim_delivery kd
        LEFT JOIN tr_linen_transaction tr ON tr.id = kd.transaction_id
        LEFT JOIN mst_hospital h ON h.id = tr.hospital_id
@@ -1001,7 +1001,8 @@ export const getRekapKgLinen = async (req, res) => {
       agg.total_kg_valet += Number(row.total_kg_valet || 0);
       agg.total_kg_admin += Number(row.total_kg_admin || 0);
       if (row.kg_total != null) {
-        agg.total_kg_agreement += kgAgreement ?? 0;
+        // Tambahan kg karena kg aktual di bawah minimum
+        agg.total_kg_agreement += row.kg_total - Math.max(parseKg(row.total_kg_valet) ?? 0, parseKg(row.total_kg_admin) ?? 0);
         agg.total_kg_tagih += row.kg_total;
       }
       agg.express_count += Number(row.is_express) === 1 ? 1 : 0;
@@ -1238,7 +1239,7 @@ export const getKurangKirimDeliveryById = async (req, res) => {
       `SELECT kd.*, tr.form_number AS original_form_number, tr.pickup_date AS original_pickup_date,
               tr.hospital_id, h.hospital_name,
               tr.total_kg_valet, tr.is_express, h.kg_agreement,
-              CASE WHEN tr.total_kg_valet IS NULL THEN NULL ELSE tr.total_kg_valet + COALESCE(h.kg_agreement, 0) END AS kg_total
+              CASE WHEN tr.total_kg_valet IS NULL THEN NULL ELSE GREATEST(tr.total_kg_valet, COALESCE(h.kg_agreement, 0)) END AS kg_total
          FROM tr_kurang_kirim_delivery kd
          INNER JOIN tr_linen_transaction tr ON tr.id = kd.transaction_id
          LEFT JOIN mst_hospital h ON h.id = tr.hospital_id

@@ -188,7 +188,7 @@ export const createHospital = async (req, res) => {
   // Opsional; hanya berlaku untuk RS billing kilogram
   const kgAgreement = billing_by_kg ? parsePrice(kg_agreement) : null;
   if (kgAgreement != null && kgAgreement < 0) {
-    return res.status(400).json({ message: "Kg perjanjian tidak boleh negatif" });
+    return res.status(400).json({ message: "Kg minimum tidak boleh negatif" });
   }
 
   try {
@@ -308,7 +308,7 @@ export const updateHospital = async (req, res) => {
   // Opsional; hanya berlaku untuk RS billing kilogram
   const kgAgreement = billing_by_kg ? parsePrice(kg_agreement) : null;
   if (kgAgreement != null && kgAgreement < 0) {
-    return res.status(400).json({ message: "Kg perjanjian tidak boleh negatif" });
+    return res.status(400).json({ message: "Kg minimum tidak boleh negatif" });
   }
 
   try {
