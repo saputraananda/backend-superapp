@@ -4,12 +4,53 @@ import {
 	buildUnifiedOmzetWhere,
 	omzetAmountExpr,
 } from "./cleanoxOmzetUnified.js";
+import {
+	buildPaymentRowSlices,
+	loadPaymentGroupsByTransactionIds,
+} from "./riwayatTransaksiCleanoxController.js";
 
 function fmtLocalDate(dt) {
 	const y = dt.getFullYear();
 	const m = String(dt.getMonth() + 1).padStart(2, "0");
 	const dd = String(dt.getDate()).padStart(2, "0");
 	return `${y}-${m}-${dd}`;
+}
+
+/**
+ * Uang masuk per tanggal: nota POS dipecah per pembayaran (DP dan pelunasan di tanggal masing-masing);
+ * Smartlink dan nota tanpa baris pembayaran memakai tanggal omzet.
+ */
+export async function loadSalesByPaymentDate({ serviceMode, dateStart, dateEnd }) {
+	const where = buildUnifiedOmzetWhere({ serviceMode, dateStart, dateEnd, alias: "v" });
+	const [rows] = await safeCleanoxQuery(
+		`SELECT v.source_system, v.pos_transaction_id, v.final_amount,
+            ${omzetAmountExpr("v", "tx")} AS amount,
+            DATE_FORMAT((${buildOmzetDateExpr("v")}), '%Y-%m-%d') AS date
+       FROM v_transactions_unified v
+       LEFT JOIN tr_transactions tx
+         ON v.source_system = 'pos' AND tx.id = v.pos_transaction_id
+       WHERE ${where.sql}`,
+		where.params,
+	);
+	const posIds = (rows || [])
+		.filter((row) => row.source_system === "pos")
+		.map((row) => Number(row.pos_transaction_id));
+	const paymentsById = await loadPaymentGroupsByTransactionIds(posIds);
+
+	return (rows || []).flatMap((row) => {
+		const slices =
+			row.source_system === "pos"
+				? buildPaymentRowSlices(
+						paymentsById.get(Number(row.pos_transaction_id)),
+						toNum(row.final_amount),
+						dateStart,
+						dateEnd,
+					)
+				: null;
+		return slices
+			? slices.map((slice) => ({ date: slice.paid_date, amount: slice.amount }))
+			: [{ date: row.date, amount: toNum(row.amount) }];
+	});
 }
 
 /** Cutoff 26→25 from asOfDate (YYYY-MM-DD). */
@@ -101,40 +142,16 @@ export async function getPendapatanCleanox(req, res) {
 			if (effectiveAsOfDate < dateStart) effectiveAsOfDate = dateStart;
 		}
 
-		const omzetExpr = buildOmzetDateExpr("v");
-		const omzetAmount = omzetAmountExpr("v", "tx");
-		const posPaymentJoin = `LEFT JOIN tr_transactions tx
-        ON v.source_system = 'pos' AND tx.id = v.pos_transaction_id`;
-		const whereOmzet = buildUnifiedOmzetWhere({
-			serviceMode,
-			dateStart,
-			dateEnd: effectiveAsOfDate,
-			alias: "v",
-		});
+		const sales = await loadSalesByPaymentDate({ serviceMode, dateStart, dateEnd: effectiveAsOfDate });
+		const cleanoxActual = sales.reduce((sum, sale) => sum + sale.amount, 0);
 
-		const [actualRows] = await safeCleanoxQuery(
-			`SELECT COALESCE(SUM(${omzetAmount}), 0) AS actual_sales
-       FROM v_transactions_unified v
-       ${posPaymentJoin}
-       WHERE ${whereOmzet.sql}`,
-			whereOmzet.params,
-		);
-		const cleanoxActual = toNum(actualRows?.[0]?.actual_sales);
-
-		const [trendRows] = await safeCleanoxQuery(
-			`SELECT DATE_FORMAT((${omzetExpr}), '%Y-%m-%d') AS date,
-              COALESCE(SUM(${omzetAmount}), 0) AS sales
-       FROM v_transactions_unified v
-       ${posPaymentJoin}
-       WHERE ${whereOmzet.sql}
-       GROUP BY DATE_FORMAT((${omzetExpr}), '%Y-%m-%d')
-       ORDER BY date ASC`,
-			whereOmzet.params,
-		);
-		const trend = (trendRows || []).map((r) => ({
-			date: String(r.date).slice(0, 10),
-			sales: toNum(r.sales),
-		}));
+		const salesByDate = new Map();
+		for (const { date, amount } of sales) {
+			salesByDate.set(date, (salesByDate.get(date) || 0) + amount);
+		}
+		const trend = [...salesByDate.entries()]
+			.sort(([a], [b]) => a.localeCompare(b))
+			.map(([date, amount]) => ({ date, sales: amount }));
 
 		const endDt = new Date(dateEnd + "T12:00:00");
 		const targetTahun = endDt.getFullYear();

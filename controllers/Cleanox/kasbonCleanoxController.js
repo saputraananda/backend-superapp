@@ -34,7 +34,10 @@ async function getPaymentTotals(kasbonIds) {
 		`
 			SELECT kasbon_id,
 				SUM(CASE WHEN status = 'terbayar' THEN amount ELSE 0 END) AS total_paid,
-				MAX(installment_no IS NOT NULL) AS has_schedule
+				MAX(installment_no IS NOT NULL) AS has_schedule,
+				COUNT(DISTINCT installment_no) AS installment_total,
+				-- bayar sebagian menyisakan baris 'belum' dengan nomor termin yang sama
+				COUNT(DISTINCT CASE WHEN status = 'belum' THEN installment_no END) AS installment_unpaid
 			FROM tr_worker_kasbon_payment
 			WHERE kasbon_id IN (${placeholders})
 			GROUP BY kasbon_id
@@ -44,16 +47,23 @@ async function getPaymentTotals(kasbonIds) {
 	return new Map(
 		(rows || []).map((r) => [
 			Number(r.kasbon_id),
-			{ totalPaid: Number(r.total_paid || 0), hasSchedule: Number(r.has_schedule) === 1 },
+			{
+				totalPaid: Number(r.total_paid || 0),
+				hasSchedule: Number(r.has_schedule) === 1,
+				installmentTotal: Number(r.installment_total || 0),
+				installmentPaid: Number(r.installment_total || 0) - Number(r.installment_unpaid || 0),
+			},
 		])
 	);
 }
 
 // Sisa hanya bermakna untuk pinjaman atau pengajuan yang punya jadwal cicilan.
-function describePayments(kasbon, { totalPaid = 0, hasSchedule = false } = {}) {
+function describePayments(kasbon, { totalPaid = 0, hasSchedule = false, installmentTotal = 0, installmentPaid = 0 } = {}) {
 	const tracked = kasbon.type === "pinjaman" || hasSchedule;
 	return {
 		has_schedule: hasSchedule,
+		installment_total: installmentTotal,
+		installment_paid: installmentPaid,
 		total_paid: tracked ? totalPaid : null,
 		remaining: tracked && kasbon.amount_approved != null ? Number(kasbon.amount_approved) - totalPaid : null,
 	};

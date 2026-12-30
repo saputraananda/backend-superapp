@@ -44,12 +44,18 @@ function buildSignedHeaders({ key, keyId, method, servicePath, fileBuffer, actor
 	return headers;
 }
 
-async function sendSignedRequest({ method = "GET", servicePath, file = null, actorEmployeeId = null }) {
+async function sendSignedRequest({ method = "GET", servicePath, file = null, json = null, actorEmployeeId = null }) {
 	const { apiUrl, key, keyId } = readServiceConfig();
-	const headers = buildSignedHeaders({ key, keyId, method, servicePath, fileBuffer: file?.buffer, actorEmployeeId });
+	const jsonBuffer = json ? Buffer.from(JSON.stringify(json)) : null;
+	const headers = buildSignedHeaders({
+		key, keyId, method, servicePath, fileBuffer: file?.buffer ?? jsonBuffer, actorEmployeeId,
+	});
 
 	let body;
-	if (file) {
+	if (jsonBuffer) {
+		headers["Content-Type"] = "application/json";
+		body = jsonBuffer;
+	} else if (file) {
 		body = new FormData();
 		body.append("file", new Blob([file.buffer], { type: "application/pdf" }), file.originalname || "slip-gaji.pdf");
 	}
