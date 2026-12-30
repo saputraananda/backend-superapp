@@ -9,7 +9,7 @@ import { buildKasbonProofUrl } from "./hrisAssetHelpers.js";
 import { notifyWaschenRealtime } from "../../../utils/notifyWaschenRealtime.js";
 
 import { uploadKasbonPaymentProof, deleteWaschenMobileUpload } from "../utils/waschenMobileUpload.js";
-import { buildKasbonSummary, currentCutoff, getEmployeeSalary, insertSchedule, splitInstallments } from "./kasbonLimit.js";
+import { billingMonthOf, buildKasbonSummary, currentCutoff, getEmployeeSalary, insertSchedule, splitInstallments } from "./kasbonLimit.js";
 
 
 
@@ -404,6 +404,35 @@ export const getKasbonById = async (req, res) => {
 
     const approved = Number(rows[0].amount_approved ?? rows[0].amount_requested) || 0;
 
+    const row = rows[0];
+    const isPending = row.status === "pengajuan" || row.status === "proses";
+    // Pengajuan yang belum diputus tidak ikut memotong sisa saldo yang ditampilkan
+    const [summary, [employees], [roles], [others]] = await Promise.all([
+      buildKasbonSummary(row.employee_id, isPending ? id : null),
+      safeQuery("SELECT employee_code FROM mst_employee WHERE employee_id = ? LIMIT 1", [row.employee_id]),
+      safeMyWaschenQuery(
+        `SELECT r.role, o.name AS outlet_name
+         FROM mst_role r
+         LEFT JOIN mst_outlet o ON o.id = r.outlet_id
+         WHERE r.employee_id = ?
+         ORDER BY r.id ASC LIMIT 1`,
+        [row.employee_id],
+      ),
+      safeMyWaschenQuery(
+        `SELECT k.id, k.type, k.status, k.submission_date,
+                COALESCE(k.amount_approved, k.amount_requested) AS amount,
+                SUM(p.status = 'belum') AS unpaid_terms,
+                SUM(CASE WHEN p.status = 'belum' THEN p.amount ELSE 0 END) AS unpaid_amount
+         FROM tr_kasbon k
+         LEFT JOIN tr_kasbon_payment p ON p.kasbon_id = k.id
+         WHERE k.employee_id = ? AND k.id <> ? AND k.status <> 'ditolak'
+         GROUP BY k.id
+         HAVING k.status IN ('pengajuan','proses') OR unpaid_terms > 0
+         ORDER BY k.submission_date DESC, k.id DESC`,
+        [row.employee_id, id],
+      ),
+    ]);
+
     return res.json({
 
       success: true,
@@ -421,6 +450,20 @@ export const getKasbonById = async (req, res) => {
           due_date: toISODate(p.due_date),
           payment_date: toISODate(p.payment_date),
           proof_url: buildKasbonProofUrl(req, p.proof_path),
+        })),
+
+        employee_code: employees[0]?.employee_code || null,
+        employee_role: roles[0]?.role || null,
+        outlet_name: roles[0]?.outlet_name || null,
+        balance: { limit: summary.limit, sisa: summary.sisa, has_salary: summary.hasSalary },
+        others: others.map((o) => ({
+          id: o.id,
+          type: o.type,
+          status: o.status,
+          submission_date: toISODate(o.submission_date),
+          amount: Number(o.amount) || 0,
+          unpaid_terms: Number(o.unpaid_terms) || 0,
+          unpaid_amount: Number(o.unpaid_amount) || 0,
         })),
 
         total_paid: totalPaid,
@@ -498,7 +541,7 @@ export const approveKasbon = async (req, res) => {
 
     const [rows] = await safeMyWaschenQuery(
 
-      `SELECT id, employee_id, type, status, amount_requested, tenor_count FROM tr_kasbon WHERE id = ? LIMIT 1`,
+      `SELECT id, employee_id, type, status, submission_date, amount_requested, tenor_count FROM tr_kasbon WHERE id = ? LIMIT 1`,
 
       [id],
 
@@ -536,7 +579,17 @@ export const approveKasbon = async (req, res) => {
 
     }
 
-    const tenor = row.type === "kasbon" ? 1 : Math.max(1, Number(row.tenor_count) || 1);
+    const submittedOn = toISODate(row.submission_date);
+
+    // Admin boleh mengubah jumlah termin pinjaman saat menyetujui; tidak dikirim = sesuai pengajuan.
+    const askedTenor = req.body.tenor_count;
+    const tenor = row.type === "kasbon" ? 1
+      : askedTenor != null && askedTenor !== "" ? Number(askedTenor)
+        : Math.max(1, Number(row.tenor_count) || 1);
+
+    if (!Number.isInteger(tenor) || tenor < 1 || tenor > 36) {
+      return res.status(422).json({ success: false, message: "Jumlah termin pinjaman harus 1 sampai 36" });
+    }
 
     const amounts = splitInstallments(approved, tenor);
 
@@ -594,6 +647,9 @@ export const approveKasbon = async (req, res) => {
 
         actorName: actor.name,
 
+        // Tagihan ikut cutoff tanggal pengajuan, bukan tanggal disetujui.
+        billingMonth: submittedOn ? billingMonthOf(submittedOn) : null,
+
       }, q);
 
       await conn.commit();
@@ -623,6 +679,160 @@ export const approveKasbon = async (req, res) => {
 };
 
 
+
+/**
+ * Ubah kasbon/pinjaman yang sudah disetujui. Pembayaran yang sudah lunas tidak disentuh;
+ * sisa nominal (total - sudah dibayar) dibagi ulang ke termin yang belum lunas.
+ */
+export const updateApprovedKasbon = async (req, res) => {
+  const id = Number(req.params.id);
+  const fail = (code, message) => Object.assign(new Error(message), { httpCode: code });
+  const rupiah = (n) => `Rp ${Number(n).toLocaleString("id-ID")}`;
+  const monthIndex = (ym) => Number(ym.slice(0, 4)) * 12 + Number(ym.slice(5, 7)) - 1;
+  const dueOf = (index) => `${Math.floor(index / 12)}-${String((index % 12) + 1).padStart(2, "0")}-25`;
+  let conn;
+  try {
+    const amount = Number(req.body.amount);
+    const paymentMethod = String(req.body.payment_method || "").trim();
+    const submissionDate = String(req.body.submission_date || "").trim();
+    const note = String(req.body.note || "").trim().slice(0, 500);
+    if (!id) throw fail(422, "ID tidak valid");
+    if (!Number.isInteger(amount) || amount <= 0) throw fail(422, "Nominal harus lebih dari 0");
+    if (paymentMethod !== "potong_gaji" && paymentMethod !== "langsung") throw fail(422, "Metode bayar wajib dipilih");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(submissionDate) || Number.isNaN(Date.parse(submissionDate))) throw fail(422, "Tanggal wajib diisi");
+
+    conn = await myWaschenPool.getConnection();
+    await conn.beginTransaction();
+    const [[row]] = await conn.query("SELECT * FROM tr_kasbon WHERE id = ? LIMIT 1 FOR UPDATE", [id]);
+    if (!row) throw fail(404, "Data tidak ditemukan");
+    if (row.status !== "disetujui") throw fail(422, "Hanya yang sudah disetujui yang bisa diubah di sini");
+    const [payRows] = await conn.query(
+      "SELECT * FROM tr_kasbon_payment WHERE kasbon_id = ? ORDER BY installment_no ASC, id ASC FOR UPDATE",
+      [id],
+    );
+
+    const isLoan = row.type === "pinjaman";
+    const isAdminEntry = Number(row.is_opening_balance) === 1;
+    const tenor = isLoan ? Number(req.body.tenor_count) : 1;
+    if (!Number.isInteger(tenor) || tenor < 1 || tenor > 36) throw fail(422, "Jumlah termin pinjaman harus 1 sampai 36");
+    const requested = Number(row.amount_requested) || 0;
+    if (!isAdminEntry && amount > requested) throw fail(422, `Nominal tidak boleh melebihi pengajuan karyawan (${rupiah(requested)})`);
+
+    const pays = payRows.map((p, i) => ({ ...p, no: Number(p.installment_no) || i + 1, due: toISODate(p.due_date || p.payment_date) }));
+    const paid = pays.filter((p) => p.status === "terbayar");
+    const open = pays.filter((p) => p.status !== "terbayar");
+    const paidTotal = paid.reduce((sum, p) => sum + Math.round(Number(p.amount) || 0), 0);
+    const maxPaidNo = Math.max(0, ...paid.map((p) => p.no));
+    if (amount < paidTotal) throw fail(422, `Nominal tidak boleh di bawah yang sudah dibayar (${rupiah(paidTotal)})`);
+    if (tenor < maxPaidNo) throw fail(422, `Termin ${maxPaidNo} sudah dibayar, jadi jumlah termin minimal ${maxPaidNo}`);
+
+    const oldAmount = Math.round(Number(row.amount_approved ?? row.amount_requested) || 0);
+    const oldTenor = Math.max(1, Number(row.tenor_count) || 1);
+    const resplit = amount !== oldAmount || tenor !== oldTenor || pays.length === 0;
+
+    // Termin yang masih ditagih: belum ada pembayaran, atau baru dibayar sebagian. Kasbon hanya punya satu.
+    const openNos = new Set(open.map((p) => p.no));
+    const paidNos = new Set(paid.map((p) => p.no));
+    const remainder = amount - paidTotal;
+    const targetNos = !resplit ? [...openNos]
+      : remainder === 0 ? []
+        : !isLoan ? [1]
+          : Array.from({ length: tenor }, (_, i) => i + 1).filter((no) => openNos.has(no) || !paidNos.has(no));
+    if (remainder > 0 && targetNos.length === 0) throw fail(422, "Semua termin sudah lunas. Tambah jumlah termin untuk menagih sisanya.");
+
+    const defaultMonth = billingMonthOf(submissionDate);
+    const oldMonth = open[0]?.due?.slice(0, 7) || null;
+    const billingMonth = String(req.body.billing_month || "").trim() || oldMonth || defaultMonth;
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(billingMonth)) throw fail(422, "Bulan mulai ditagih tidak valid");
+    const dateChanged = submissionDate !== toISODate(row.submission_date);
+    if (billingMonth < defaultMonth && (dateChanged || billingMonth !== oldMonth)) {
+      throw fail(422, "Bulan mulai ditagih tidak boleh sebelum periode tanggal kasbon");
+    }
+
+    const amounts = remainder > 0 && resplit ? splitInstallments(remainder, targetNos.length) : [];
+    const keepDue = billingMonth === oldMonth;
+    const plan = [];
+    if (resplit) {
+      targetNos.forEach((no, i) => {
+        const old = open.find((p) => p.no === no);
+        plan.push({ id: old?.id || null, no, amount: amounts[i], due: keepDue && old ? old.due : dueOf(monthIndex(billingMonth) + no - targetNos[0]) });
+      });
+    } else {
+      for (const p of open) {
+        plan.push({ id: p.id, no: p.no, amount: Math.round(Number(p.amount) || 0), due: keepDue ? p.due : dueOf(monthIndex(billingMonth) + p.no - open[0].no) });
+      }
+    }
+    if (plan.some((p) => p.amount <= 0)) throw fail(422, "Nominal terlalu kecil untuk jumlah termin ini");
+
+    // Limit hanya menahan kalau beban barunya lebih besar dari sebelumnya
+    const { start, end } = currentCutoff();
+    const chargeOf = (list) => {
+      const active = list.filter((p) => p.due >= start);
+      if (!isLoan) return active.reduce((sum, p) => sum + Math.round(Number(p.amount) || 0), 0);
+      const now = active.filter((p) => p.due <= end);
+      return now.length ? now.reduce((sum, p) => sum + Math.round(Number(p.amount) || 0), 0) : Math.round(Number(active[0]?.amount) || 0);
+    };
+    const charge = chargeOf(plan);
+    if (charge > chargeOf(open)) {
+      const summary = await buildKasbonSummary(row.employee_id, id);
+      if (!summary.hasSalary) throw fail(422, "Take Home Pay karyawan belum diisi. Lengkapi dulu di Master Karyawan.");
+      if (charge > summary.sisa) {
+        throw fail(422, `${isLoan ? "Cicilan per bulan" : "Nominal"} (${rupiah(charge)}) melebihi sisa limit (${rupiah(summary.sisa)}).`);
+      }
+    }
+
+    // Nilai lama ikut tercatat di log aktivitas (body dicatat setelah respons terkirim)
+    req.body.sebelum = {
+      amount: oldAmount, tenor_count: oldTenor, submission_date: toISODate(row.submission_date), billing_month: oldMonth,
+      payment_method: row.payment_method, note: isAdminEntry ? row.purpose : row.approved_note,
+      jadwal: open.map((p) => ({ termin: p.no, jatuh_tempo: p.due, nominal: Number(p.amount) })),
+    };
+
+    await conn.query(
+      `UPDATE tr_kasbon
+       SET amount_approved = ?, amount_requested = ?, tenor_count = ?, installment_amount = ?, submission_date = ?,
+           payment_method = ?, approved_note = ?, purpose = ?
+       WHERE id = ?`,
+      [
+        amount,
+        isAdminEntry ? amount : row.amount_requested,
+        tenor,
+        resplit ? (amounts[0] ?? row.installment_amount) : row.installment_amount,
+        submissionDate,
+        paymentMethod,
+        note || null,
+        isAdminEntry ? note : row.purpose,
+        id,
+      ],
+    );
+    const keepIds = new Set(plan.map((p) => p.id).filter(Boolean));
+    const dropIds = open.map((p) => p.id).filter((payId) => !keepIds.has(payId));
+    if (dropIds.length) await conn.query("DELETE FROM tr_kasbon_payment WHERE id IN (?) AND status = 'belum'", [dropIds]);
+    for (const p of plan) {
+      if (p.id) {
+        await conn.query(
+          "UPDATE tr_kasbon_payment SET amount = ?, due_date = ?, payment_date = ?, payment_method = ? WHERE id = ? AND status = 'belum'",
+          [p.amount, p.due, p.due, paymentMethod, p.id],
+        );
+      } else {
+        await conn.query(
+          `INSERT INTO tr_kasbon_payment (kasbon_id, installment_no, payment_date, due_date, amount, payment_method, status)
+           VALUES (?, ?, ?, ?, ?, ?, 'belum')`,
+          [id, p.no, p.due, p.due, p.amount, paymentMethod],
+        );
+      }
+    }
+    await conn.commit();
+    await notifyWaschenRealtime({ domain: "kasbon", employeeId: row.employee_id, action: "update" });
+    return res.json({ success: true, message: "Perubahan disimpan" });
+  } catch (err) {
+    try { await conn?.rollback(); } catch { /* belum ada transaksi */ }
+    if (!err.httpCode) console.error("updateApprovedKasbon:", err);
+    return res.status(err.httpCode || 500).json({ success: false, message: err.message });
+  } finally {
+    conn?.release();
+  }
+};
 
 export const rejectKasbon = async (req, res) => {
 
@@ -795,7 +1005,7 @@ export const createOpeningBalance = async (req, res) => {
 
     if (!employeeId || (type !== "kasbon" && type !== "pinjaman")) {
 
-      return res.status(422).json({ success: false, message: "Karyawan dan jenis saldo awal wajib diisi" });
+      return res.status(422).json({ success: false, message: "Karyawan dan jenis wajib diisi" });
 
     }
 
@@ -811,7 +1021,7 @@ export const createOpeningBalance = async (req, res) => {
 
     if (!amount || amount <= 0) {
 
-      return res.status(422).json({ success: false, message: "Saldo terakhir harus lebih dari 0" });
+      return res.status(422).json({ success: false, message: "Nominal harus lebih dari 0" });
 
     }
 
@@ -827,8 +1037,22 @@ export const createOpeningBalance = async (req, res) => {
 
     if (!Number.isInteger(currentNo) || currentNo < 1 || currentNo > tenor) {
 
-      return res.status(422).json({ success: false, message: "Termin yang jatuh tempo sekarang harus di antara 1 dan jumlah termin" });
+      return res.status(422).json({ success: false, message: "Termin yang mulai ditagih harus di antara 1 dan jumlah termin" });
 
+    }
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(submissionDate) || Number.isNaN(Date.parse(submissionDate))) {
+      return res.status(422).json({ success: false, message: "Tanggal wajib diisi" });
+    }
+
+    // Mulai ditagih: default dari cutoff tanggal kasbon (bukan tanggal input), admin boleh memundurkan.
+    const defaultMonth = billingMonthOf(submissionDate);
+    const billingMonth = String(req.body.billing_month || "").trim() || defaultMonth;
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(billingMonth)) {
+      return res.status(422).json({ success: false, message: "Bulan mulai ditagih tidak valid" });
+    }
+    if (billingMonth < defaultMonth) {
+      return res.status(422).json({ success: false, message: "Bulan mulai ditagih tidak boleh sebelum periode tanggal kasbon" });
     }
 
     const emp = await getEmployeeSalary(employeeId);
@@ -845,20 +1069,23 @@ export const createOpeningBalance = async (req, res) => {
 
     const amounts = splitInstallments(amount, tenor);
 
-    const charge = type === "pinjaman" ? amounts[currentNo - 1] : amount;
+    // Limit bulan ini hanya terpakai termin yang jatuh di cutoff berjalan (sama dengan reservedAmount).
+    // Mulai ditagih bulan depan / lusa: cicilan pertamanya tetap dicek. Bulan lewat = tunggakan, tidak menahan limit.
+    const cur = currentCutoff();
+    const [by, bm] = billingMonth.split("-").map(Number);
+    const monthsPassed = (cur.year - by) * 12 + (cur.month - bm);
+    const charge = type === "pinjaman"
+      ? amounts[currentNo - 1 + Math.max(0, monthsPassed)] || 0
+      : monthsPassed > 0 ? 0 : amount;
 
     if (charge > summary.sisa) {
 
       const message = type === "pinjaman"
         ? `Cicilan bulan ini (Rp ${charge.toLocaleString("id-ID")}) melebihi sisa limit (Rp ${summary.sisa.toLocaleString("id-ID")}).`
-        : `Saldo terakhir melebihi sisa limit (Rp ${summary.sisa.toLocaleString("id-ID")}).`;
+        : `Nominal melebihi sisa limit (Rp ${summary.sisa.toLocaleString("id-ID")}).`;
 
       return res.status(422).json({ success: false, message });
 
-    }
-
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(submissionDate)) {
-      return res.status(422).json({ success: false, message: "Tanggal wajib diisi" });
     }
 
     const conn = await myWaschenPool.getConnection();
@@ -929,6 +1156,8 @@ export const createOpeningBalance = async (req, res) => {
 
         paidNote: purpose || null,
 
+        billingMonth,
+
       }, q);
 
       await conn.commit();
@@ -947,7 +1176,7 @@ export const createOpeningBalance = async (req, res) => {
 
     await notifyWaschenRealtime({ domain: "kasbon", employeeId, action: "opening" });
 
-    return res.status(201).json({ success: true, message: "Saldo awal tersimpan", id: openingId });
+    return res.status(201).json({ success: true, message: `${type === "pinjaman" ? "Pinjaman" : "Kasbon"} berhasil ditambahkan`, id: openingId });
 
   } catch (err) {
 
