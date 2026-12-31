@@ -3,7 +3,7 @@ import { requireAuth } from "../../middleware/auth.js";
 import { uploadWarehouse } from "../../middleware/upload.js";
 import {
     getSummary, listIncoming, receiveIncoming, rejectIncoming,
-    listStock, createStockCount, listLogs, getStockHistory, createReceipt,
+    listStock, editStockItem, createStockCount, listLogs, getStockHistory, createReceipt,
 } from "../../controllers/Warehouse/warehouseAlora.controller.js";
 import {
     listOutlets, listDistributions, createDistribution, cancelDistribution,
@@ -11,6 +11,7 @@ import {
 import {
     listOutletStock, createManagementCount, getOutletItemHistory, getPeriodReport,
 } from "../../controllers/Warehouse/waschenStock.controller.js";
+import { listWhItems, saveWhItem } from "../../controllers/Warehouse/whItem.controller.js";
 import { listCatalog, saveCatalogOutlets } from "../../controllers/Warehouse/waschenCatalog.controller.js";
 import { waschenVendor, cleanoxVendor } from "../../controllers/masterDataSuperApp/masterVendorController.js";
 
@@ -22,7 +23,11 @@ router.get("/alora/incoming", requireAuth, listIncoming);
 router.post("/alora/incoming/:id/receive", requireAuth, uploadWarehouse.single("photo"), receiveIncoming);
 router.post("/alora/incoming/:id/reject", requireAuth, rejectIncoming);
 router.post("/alora/receipts", requireAuth, uploadWarehouse.single("photo"), createReceipt);
+router.get("/alora/items", requireAuth, listWhItems);
+router.post("/alora/items", requireAuth, saveWhItem);
+router.put("/alora/items/:id", requireAuth, saveWhItem);
 router.get("/alora/stock", requireAuth, listStock);
+router.put("/alora/stock/:itemId", requireAuth, editStockItem);
 router.get("/alora/stock/:itemId/history", requireAuth, getStockHistory);
 router.post("/alora/stock-count", requireAuth, uploadWarehouse.single("photo"), createStockCount);
 router.get("/alora/logs", requireAuth, listLogs);

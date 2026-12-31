@@ -1,14 +1,15 @@
 // ════════════════════════════════════════════════════════════════════════════
 // WAREHOUSE ALORA (gudang pusat) — rancangan: agent/WarehouseWaschen.md
 //   Barang Masuk : tr_purchase_request_item (DB utama) dari pembayaran pengajuan
-//   Stok / Log   : my_waschen.tr_wh_stock / tr_wh_log
-//   SO Gudang    : my_waschen.tr_stock_count (location warehouse, source management)
+//   Stok / Log   : tr_wh_stock / tr_wh_log (DB utama), item = mst_wh_item
+//   SO Gudang    : tr_wh_stock_count (DB utama)
 // ════════════════════════════════════════════════════════════════════════════
 
-import { safeQuery, safeMyWaschenQuery, myWaschenPool } from "../../db/pool.js";
+import { safeQuery, mainPool } from "../../db/pool.js";
 import { nowWIB } from "../../utils/timeWIB.js";
 import { whSchemaReady, getWarehouseAloraId, COMPANY } from "./utils/whSchema.js";
-import { getWaschenItems, getItemMap } from "./utils/whItems.js";
+import { getWhItems, getWhItemMap, resolveWhItemId } from "./utils/whSentralItems.js";
+import { getItemMap } from "./utils/whItems.js";
 import { applyWhMovement } from "./utils/whStock.js";
 
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
@@ -31,19 +32,27 @@ export const getSummary = async (_req, res) => {
     try {
         await whSchemaReady;
         const whId = await getWarehouseAloraId();
-        const [[[pending]], [[stock]], [[transit]]] = await Promise.all([
+        const [[[pending]], [[stock]], [[transit]], [[low]]] = await Promise.all([
             safeQuery(
                 `SELECT COUNT(*) AS n FROM tr_purchase_request_item i
                  JOIN tr_purchase_request pr ON pr.pr_id = i.pr_id AND pr.is_deleted = 0
                  WHERE i.wh_status = 'Menunggu'`
             ),
-            safeMyWaschenQuery(
+            safeQuery(
                 `SELECT COUNT(*) AS items, COALESCE(SUM(qty_current > 0), 0) AS in_stock
                  FROM tr_wh_stock WHERE warehouse_id = ?`, [whId]
             ),
-            safeMyWaschenQuery(
-                `SELECT COUNT(*) AS n FROM tr_outlet_incoming
-                 WHERE source = 'transfer' AND warehouse_id = ? AND status = 'Dikirim'`, [whId]
+            safeQuery(
+                `SELECT COUNT(*) AS n FROM tr_wh_transfer_item
+                 WHERE warehouse_id = ? AND status = 'Dikirim'`, [whId]
+            ),
+            // Di bawah minimum: Tersedia (stok − dalam pengiriman) < min — sama dengan is_low di listStock
+            safeQuery(
+                `SELECT COUNT(*) AS n FROM tr_wh_stock s
+                 JOIN mst_wh_item i ON i.id = s.item_id AND i.is_active = 1
+                 LEFT JOIN (SELECT item_id, SUM(qty_expected) AS qty FROM tr_wh_transfer_item
+                            WHERE warehouse_id = ? AND status = 'Dikirim' GROUP BY item_id) t ON t.item_id = s.item_id
+                 WHERE s.warehouse_id = ? AND s.min_stock > 0 AND s.qty_current - COALESCE(t.qty, 0) < s.min_stock`, [whId, whId]
             ),
         ]);
         res.json({
@@ -52,6 +61,7 @@ export const getSummary = async (_req, res) => {
                 pending_incoming: Number(pending.n) || 0,
                 stock_items: Number(stock.in_stock) || 0,
                 in_transit: Number(transit.n) || 0,
+                low_stock: Number(low.n) || 0,
             },
         });
     } catch (err) {
@@ -77,15 +87,14 @@ async function listManualReceipts({ search = "", limit = 200 }) {
         const like = `%${search}%`;
         params.push(like, like, like);
     }
-    const [[cnt]] = await safeMyWaschenQuery(
-        `SELECT COUNT(*) AS n FROM tr_wh_receipt r JOIN mst_inventory_item i ON i.id = r.item_id WHERE ${where.join(" AND ")}`, params
+    const [[cnt]] = await safeQuery(
+        `SELECT COUNT(*) AS n FROM tr_wh_receipt r JOIN mst_wh_item i ON i.id = r.item_id WHERE ${where.join(" AND ")}`, params
     );
-    const [rows] = await safeMyWaschenQuery(
+    const [rows] = await safeQuery(
         `SELECT r.id, r.receipt_no, r.source, r.item_id, r.qty, r.unit_price, r.notes, r.photo_url,
-                r.employee_id, r.created_at, i.name AS item_name, COALESCE(u.symbol, u.name) AS unit
+                r.employee_id, r.created_at, i.name AS item_name, i.unit
          FROM tr_wh_receipt r
-         JOIN mst_inventory_item i ON i.id = r.item_id
-         LEFT JOIN mst_unit u ON u.id = i.unit_id
+         JOIN mst_wh_item i ON i.id = r.item_id
          WHERE ${where.join(" AND ")}
          ORDER BY r.created_at DESC, r.id DESC LIMIT ?`,
         [...params, limit]
@@ -139,11 +148,11 @@ export const createReceipt = async (req, res) => {
         lines.push({ itemId, qty, price: price > 0 ? price : null });
     }
 
-    const conn = await myWaschenPool.getConnection();
+    const conn = await mainPool.getConnection();
     try {
         await whSchemaReady;
         const whId = await getWarehouseAloraId();
-        const items = await getItemMap(COMPANY.WASCHEN, lines.map((l) => l.itemId));
+        const items = await getWhItemMap(lines.map((l) => l.itemId));
         const missing = lines.find((l) => !items.has(l.itemId));
         if (missing) return res.status(404).json({ success: false, message: `Item #${missing.itemId} tidak ditemukan` });
 
@@ -278,13 +287,14 @@ export const receiveIncoming = async (req, res) => {
             return res.status(409).json({ success: false, message: "Barang ini sudah diproses sebelumnya" });
         }
 
-        // 2) Tambah stok Warehouse (my_waschen). Gagal → klaim dibatalkan.
-        const conn = await myWaschenPool.getConnection();
+        // 2) Tambah stok Gudang Sentral (item unit bisnis → item gudang). Gagal → klaim dibatalkan.
+        const conn = await mainPool.getConnection();
         try {
             await conn.beginTransaction();
             const diff = r2(qtyReceived - Number(item.qty));
+            const whItemId = await resolveWhItemId(conn, Number(item.company_id), Number(item.item_id));
             const moved = await applyWhMovement(conn, {
-                warehouseId: whId, itemId: item.item_id, movement: "IN", qty: qtyReceived,
+                warehouseId: whId, itemId: whItemId, movement: "IN", qty: qtyReceived,
                 unitPrice: item.unit_price, referenceType: "purchase_request", referenceId: item.id,
                 employeeId, at,
                 notes: `Terima pengajuan ${item.pr_code}${diff ? ` (dibeli ${Number(item.qty)}, diterima ${qtyReceived})` : ""}${notes ? ` — ${notes}` : ""}`,
@@ -340,13 +350,13 @@ export const listStock = async (req, res) => {
         const onlyStock = String(req.query.only_stock || "") === "1";
 
         const [items, [stock], [transit], [prices]] = await Promise.all([
-            getWaschenItems(),
-            safeMyWaschenQuery(`SELECT item_id, qty_current, min_stock, updated_at FROM tr_wh_stock WHERE warehouse_id = ?`, [whId]),
-            safeMyWaschenQuery(
-                `SELECT item_id, SUM(qty_expected) AS qty FROM tr_outlet_incoming
-                 WHERE source = 'transfer' AND warehouse_id = ? AND status = 'Dikirim' GROUP BY item_id`, [whId]
+            getWhItems(),
+            safeQuery(`SELECT item_id, qty_current, min_stock, updated_at FROM tr_wh_stock WHERE warehouse_id = ?`, [whId]),
+            safeQuery(
+                `SELECT item_id, SUM(qty_expected) AS qty FROM tr_wh_transfer_item
+                 WHERE warehouse_id = ? AND status = 'Dikirim' GROUP BY item_id`, [whId]
             ),
-            safeMyWaschenQuery(
+            safeQuery(
                 `SELECT l.item_id, l.unit_price FROM tr_wh_log l
                  JOIN (SELECT item_id, MAX(id) AS id FROM tr_wh_log
                        WHERE warehouse_id = ? AND movement = 'IN' AND unit_price IS NOT NULL GROUP BY item_id) x
@@ -361,19 +371,19 @@ export const listStock = async (req, res) => {
         if (dateFrom && dateTo) {
             const from = `${dateFrom} 00:00:00`, to = `${dateTo} 23:59:59`;
             const [[awal], [ins], [sos]] = await Promise.all([
-                safeMyWaschenQuery(
+                safeQuery(
                     `SELECT l.item_id, l.qty_after FROM tr_wh_log l
                      JOIN (SELECT item_id, MAX(id) AS id FROM tr_wh_log
                            WHERE warehouse_id = ? AND created_at < ? GROUP BY item_id) x ON x.id = l.id`, [whId, from]
                 ),
-                safeMyWaschenQuery(
+                safeQuery(
                     `SELECT item_id, SUM(qty) AS qty FROM tr_wh_log
                      WHERE warehouse_id = ? AND movement = 'IN' AND created_at BETWEEN ? AND ? GROUP BY item_id`, [whId, from, to]
                 ),
-                safeMyWaschenQuery(
-                    `SELECT c.item_id, c.qty_counted, c.qty_system_before, c.employee_id, c.counted_at FROM tr_stock_count c
-                     JOIN (SELECT item_id, MAX(id) AS id FROM tr_stock_count
-                           WHERE location_type = 'warehouse' AND location_id = ? AND counted_at BETWEEN ? AND ? GROUP BY item_id) x
+                safeQuery(
+                    `SELECT c.item_id, c.qty_counted, c.qty_system_before, c.employee_id, c.counted_at FROM tr_wh_stock_count c
+                     JOIN (SELECT item_id, MAX(id) AS id FROM tr_wh_stock_count
+                           WHERE warehouse_id = ? AND counted_at BETWEEN ? AND ? GROUP BY item_id) x
                        ON x.id = c.id`, [whId, from, to]
                 ),
             ]);
@@ -394,10 +404,13 @@ export const listStock = async (req, res) => {
                 const s = stockMap.get(Number(i.id));
                 const qty = r2(s?.qty_current);
                 const inTransit = transitMap.get(Number(i.id)) || 0;
+                const available = r2(qty - inTransit);
+                const minStock = r2(s?.min_stock);
                 return {
                     item_id: Number(i.id), code: i.code, name: i.name, unit: i.unit,
-                    qty_current: qty, in_transit: inTransit, available: r2(qty - inTransit),
-                    min_stock: r2(s?.min_stock), last_price: priceMap.get(Number(i.id)) ?? null,
+                    waschen_item_id: i.waschen_item_id == null ? null : Number(i.waschen_item_id),
+                    qty_current: qty, in_transit: inTransit, available,
+                    min_stock: minStock, is_low: minStock > 0 && available < minStock, last_price: priceMap.get(Number(i.id)) ?? null,
                     updated_at: s?.updated_at || null, has_row: !!s,
                     stok_awal: awalMap.get(Number(i.id)) || 0, stock_in: inMap.get(Number(i.id)) || 0,
                     so: soMap.get(Number(i.id)) || null,
@@ -408,6 +421,77 @@ export const listStock = async (req, res) => {
     } catch (err) {
         console.error("[warehouse.listStock]", err);
         res.status(500).json({ success: false, message: "Gagal memuat stok Warehouse" });
+    }
+};
+
+// ── PUT /warehouse/alora/stock/:itemId  { name, unit, qty_current, qty_before, min_stock, notes } ──
+// Edit dari modal item. Perubahan stok masuk tr_wh_log (movement SO, reference_type 'edit_stok'),
+// bukan SO fisik jadi tidak masuk tr_wh_stock_count. Ganti satuan TIDAK mengonversi angka stok.
+export const editStockItem = async (req, res) => {
+    const fail = (code, message) => res.status(code).json({ success: false, message });
+    const employeeId = employeeIdOf(req);
+    if (!employeeId) return fail(401, "Unauthorized");
+    const itemId = Number(req.params.itemId);
+    const name = clean(req.body?.name, 150);
+    const unit = clean(req.body?.unit, 30);
+    const notes = clean(req.body?.notes, 400);
+    const numOf = (v) => (v == null || v === "" || !Number.isFinite(Number(v)) ? NaN : r2(v));
+    const qty = numOf(req.body?.qty_current);
+    const qtyBefore = numOf(req.body?.qty_before);
+    const minStock = numOf(req.body?.min_stock);
+    if (!name) return fail(400, "Nama item wajib diisi");
+    if (!unit) return fail(400, "Satuan wajib diisi");
+    if (Number.isNaN(qtyBefore) || !(Math.abs(qty) <= 999999999)) return fail(400, "Stok tidak valid");
+    if (!(minStock >= 0 && minStock <= 999999999)) return fail(400, "Stok minimum tidak valid");
+
+    const conn = await mainPool.getConnection();
+    try {
+        await whSchemaReady;
+        const whId = await getWarehouseAloraId();
+        await conn.beginTransaction();
+        const [[cur]] = await conn.query(`SELECT id, name, unit FROM mst_wh_item WHERE id = ? FOR UPDATE`, [itemId]);
+        if (!cur) { await conn.rollback(); return fail(404, "Item tidak ditemukan"); }
+        const [dup] = await conn.query(`SELECT 1 FROM mst_wh_item WHERE LOWER(name) = LOWER(?) AND id <> ? LIMIT 1`, [name, itemId]);
+        if (dup.length) { await conn.rollback(); return fail(409, `Item "${name}" sudah ada`); }
+        if (name !== cur.name || unit !== cur.unit)
+            await conn.query(`UPDATE mst_wh_item SET name = ?, unit = ? WHERE id = ?`, [name, unit, itemId]);
+
+        if (qty !== qtyBefore) {
+            const [[st]] = await conn.query(
+                `SELECT qty_current FROM tr_wh_stock WHERE warehouse_id = ? AND item_id = ? FOR UPDATE`, [whId, itemId]
+            );
+            // Stok bergerak sejak modal dibuka (barang masuk / Approve outlet) → jangan ditimpa
+            if (r2(st?.qty_current) !== qtyBefore) {
+                await conn.rollback();
+                return fail(409, `Stok sudah berubah jadi ${r2(st?.qty_current)}. Tutup lalu buka lagi item ini`);
+            }
+            const [[tr]] = await conn.query(
+                `SELECT COALESCE(SUM(qty_expected), 0) AS qty FROM tr_wh_transfer_item
+                 WHERE warehouse_id = ? AND item_id = ? AND status = 'Dikirim'`, [whId, itemId]
+            );
+            const inTransit = r2(tr.qty);
+            if (qty < inTransit) {
+                await conn.rollback();
+                return fail(400, inTransit > 0 ? `Stok tidak boleh kurang dari ${inTransit} yang sedang dikirim` : "Stok tidak boleh minus");
+            }
+            await applyWhMovement(conn, {
+                warehouseId: whId, itemId, movement: "SO", qty, referenceType: "edit_stok", employeeId,
+                notes: `Edit stok${notes ? ` — ${notes}` : ""}`,
+            });
+        }
+        await conn.query(
+            `INSERT INTO tr_wh_stock (warehouse_id, item_id, qty_current, min_stock) VALUES (?, ?, 0, ?)
+             ON DUPLICATE KEY UPDATE min_stock = VALUES(min_stock), updated_at = updated_at`, [whId, itemId, minStock]
+        );
+        await conn.commit();
+        res.json({ success: true, message: `${name} disimpan` });
+    } catch (err) {
+        await conn.rollback().catch(() => {});
+        if (err?.code === "ER_DUP_ENTRY") return fail(409, `Item "${name}" sudah ada`);
+        console.error("[warehouse.editStockItem]", err);
+        fail(500, "Gagal menyimpan item");
+    } finally {
+        conn.release();
     }
 };
 
@@ -425,17 +509,17 @@ export const createStockCount = async (req, res) => {
     if (!itemId) return res.status(400).json({ success: false, message: "Item wajib dipilih" });
     if (raw === "" || !(qtyCounted >= 0)) return res.status(400).json({ success: false, message: "Hasil hitung tidak valid" });
 
-    const conn = await myWaschenPool.getConnection();
+    const conn = await mainPool.getConnection();
     try {
         await whSchemaReady;
         const whId = await getWarehouseAloraId();
-        const map = await getItemMap(COMPANY.WASCHEN, [itemId]);
+        const map = await getWhItemMap([itemId]);
         if (!map.has(itemId)) return res.status(404).json({ success: false, message: "Item tidak ditemukan" });
         const at = nowWIB();
         await conn.beginTransaction();
         const [[tr]] = await conn.query(
-            `SELECT COALESCE(SUM(qty_expected), 0) AS qty FROM tr_outlet_incoming
-             WHERE source = 'transfer' AND warehouse_id = ? AND item_id = ? AND status = 'Dikirim'`,
+            `SELECT COALESCE(SUM(qty_expected), 0) AS qty FROM tr_wh_transfer_item
+             WHERE warehouse_id = ? AND item_id = ? AND status = 'Dikirim'`,
             [whId, itemId]
         );
         const inTransit = r2(tr.qty);
@@ -445,9 +529,9 @@ export const createStockCount = async (req, res) => {
             notes: `SO Gudang${notes ? ` — ${notes}` : ""}${photoPathOf(req) ? ` [foto: ${photoPathOf(req)}]` : ""}`,
         });
         const [ins] = await conn.query(
-            `INSERT INTO tr_stock_count
-                (location_type, location_id, item_id, qty_counted, qty_system_before, source, employee_id, counted_at, notes, photo_url)
-             VALUES ('warehouse', ?, ?, ?, ?, 'management', ?, ?, ?, ?)`,
+            `INSERT INTO tr_wh_stock_count
+                (warehouse_id, item_id, qty_counted, qty_system_before, employee_id, counted_at, notes, photo_url)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
             [whId, itemId, qtyCounted, r2(moved.qtyBefore - inTransit), employeeId, at, notes, photoPathOf(req)]
         );
         await conn.query(`UPDATE tr_wh_log SET reference_id = ? WHERE id = ?`, [ins.insertId, moved.logId]);
@@ -483,14 +567,14 @@ export const listLogs = async (req, res) => {
         const whereSql = where.join(" AND ");
 
         const [[[count]], [rows]] = await Promise.all([
-            safeMyWaschenQuery(`SELECT COUNT(*) AS total FROM tr_wh_log WHERE ${whereSql}`, params),
-            safeMyWaschenQuery(
+            safeQuery(`SELECT COUNT(*) AS total FROM tr_wh_log WHERE ${whereSql}`, params),
+            safeQuery(
                 `SELECT * FROM tr_wh_log WHERE ${whereSql} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
                 [...params, limit, (page - 1) * limit]
             ),
         ]);
         const [items, names] = await Promise.all([
-            getItemMap(COMPANY.WASCHEN, rows.map((r) => Number(r.item_id))),
+            getWhItemMap(rows.map((r) => Number(r.item_id))),
             employeeNames(rows.map((r) => r.employee_id)),
         ]);
         const data = rows.map((r) => ({
@@ -513,26 +597,39 @@ export const getStockHistory = async (req, res) => {
     try {
         await whSchemaReady;
         const whId = await getWarehouseAloraId();
-        const map = await getItemMap(COMPANY.WASCHEN, [itemId]);
+        const map = await getWhItemMap([itemId]);
         const item = map.get(itemId);
         if (!item) return res.status(404).json({ success: false, message: "Item tidak ditemukan" });
 
-        const [[soRows], [priceRows]] = await Promise.all([
-            safeMyWaschenQuery(
+        const [[soRows], [priceRows], outletItems, [setRows]] = await Promise.all([
+            safeQuery(
                 `SELECT id, qty_counted, qty_system_before, employee_id, counted_at, notes, photo_url
-                 FROM tr_stock_count
-                 WHERE location_type = 'warehouse' AND location_id = ? AND item_id = ?
+                 FROM tr_wh_stock_count
+                 WHERE warehouse_id = ? AND item_id = ?
                  ORDER BY counted_at DESC, id DESC LIMIT 100`,
                 [whId, itemId]
             ),
-            safeMyWaschenQuery(
+            safeQuery(
                 `SELECT id, qty, unit_price, reference_type, reference_id, employee_id, created_at
                  FROM tr_wh_log
                  WHERE warehouse_id = ? AND item_id = ? AND movement = 'IN' AND unit_price IS NOT NULL
                  ORDER BY created_at DESC, id DESC LIMIT 100`,
                 [whId, itemId]
             ),
+            item.waschen_item_id == null ? new Map() : getItemMap(COMPANY.WASCHEN, [Number(item.waschen_item_id)]),
+            // Stok awal sistem + edit stok: ikut tampil di Riwayat SO
+            safeQuery(
+                `SELECT l.id, l.reference_type, l.qty_before, l.qty_after, l.employee_id, l.created_at,
+                        COALESCE(r.notes, l.notes) AS notes, r.photo_url
+                 FROM tr_wh_log l
+                 LEFT JOIN tr_wh_receipt r ON r.id = l.reference_id AND l.reference_type = 'wh_receipt'
+                 WHERE l.warehouse_id = ? AND l.item_id = ?
+                   AND (r.source = 'saldo_awal' OR l.reference_type = 'edit_stok')
+                 ORDER BY l.created_at DESC, l.id DESC LIMIT 100`,
+                [whId, itemId]
+            ),
         ]);
+        const outletItem = outletItems.get(Number(item.waschen_item_id)) || null;
 
         // Kode pengajuan untuk harga yang berasal dari pembayaran pengajuan
         const prItemIds = priceRows.filter((r) => r.reference_type === "purchase_request" && r.reference_id).map((r) => r.reference_id);
@@ -548,10 +645,10 @@ export const getStockHistory = async (req, res) => {
         const receiptIds = priceRows.filter((r) => r.reference_type === "wh_receipt" && r.reference_id).map((r) => r.reference_id);
         const receiptMap = new Map();
         if (receiptIds.length) {
-            const [rcs] = await safeMyWaschenQuery(`SELECT id, receipt_no, source FROM tr_wh_receipt WHERE id IN (?)`, [receiptIds]);
+            const [rcs] = await safeQuery(`SELECT id, receipt_no, source FROM tr_wh_receipt WHERE id IN (?)`, [receiptIds]);
             rcs.forEach((r) => receiptMap.set(Number(r.id), r));
         }
-        const names = await employeeNames([...soRows, ...priceRows].map((r) => r.employee_id));
+        const names = await employeeNames([...soRows, ...priceRows, ...setRows].map((r) => r.employee_id));
 
         // Perubahan harga dibanding pembelian sebelumnya (data urut terbaru dulu)
         const prices = priceRows.map((r, i) => {
@@ -569,16 +666,23 @@ export const getStockHistory = async (req, res) => {
             };
         });
         const so = soRows.map((r) => ({
-            id: r.id, counted_at: r.counted_at, notes: r.notes, photo_url: r.photo_url,
+            id: `so-${r.id}`, kind: "so", counted_at: r.counted_at, notes: r.notes, photo_url: r.photo_url,
             qty_system: r2(r.qty_system_before), qty_counted: r2(r.qty_counted),
             diff: r2(Number(r.qty_counted) - Number(r.qty_system_before)),
             employee_name: names.get(Number(r.employee_id)) || null,
         }));
+        setRows.forEach((r) => so.push({
+            id: `log-${r.id}`, kind: r.reference_type === "edit_stok" ? "edit" : "awal",
+            counted_at: r.created_at, notes: String(r.notes || "").replace(/^Edit stok( — )?/, "") || null, photo_url: r.photo_url || null,
+            qty_system: r2(r.qty_before), qty_counted: r2(r.qty_after), diff: r2(r.qty_after - r.qty_before),
+            employee_name: names.get(Number(r.employee_id)) || null,
+        }));
+        so.sort((a, b) => String(b.counted_at).localeCompare(String(a.counted_at)));
         const vals = prices.map((p) => p.unit_price);
         res.json({
             success: true,
             data: {
-                item: { id: item.id, name: item.name, unit: item.unit },
+                item: { id: item.id, name: item.name, unit: item.unit, outlet_unit: outletItem?.unit || null },
                 so,
                 prices,
                 price_stats: vals.length ? {

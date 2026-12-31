@@ -1,4 +1,4 @@
-// Mutasi stok Warehouse (my_waschen.tr_wh_stock + tr_wh_log).
+// Mutasi stok Warehouse (DB utama: tr_wh_stock + tr_wh_log); itemId = mst_wh_item.id.
 // Semua perubahan stok gudang WAJIB lewat applyWhMovement agar buku mutasi lengkap.
 
 import { nowWIB } from "../../../utils/timeWIB.js";
@@ -19,7 +19,7 @@ async function lockStockRow(conn, warehouseId, itemId) {
 
 /**
  * movement: IN (+qty) | OUT (−qty) | SO (set absolut ke qty) | SELISIH_KIRIM (catatan, stok tetap)
- * Dipanggil di dalam transaksi `conn` (my_waschen).
+ * Dipanggil di dalam transaksi `conn` (DB utama).
  * @returns {{ qtyBefore, qtyAfter, logId }}
  */
 export async function applyWhMovement(conn, {
