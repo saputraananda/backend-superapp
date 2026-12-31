@@ -5,6 +5,7 @@
 //   Stock In       : tr_outlet_incoming Diterima (distribusi + petty cash) + koreksi manual (tr_inventory_log)
 // ════════════════════════════════════════════════════════════════════════════
 
+import { mainTable } from "../../utils/outletSource.js";
 import { safeQuery, safeMyWaschenQuery, myWaschenPool } from "../../db/pool.js";
 import { whSchemaReady } from "./utils/whSchema.js";
 import { todayWIB } from "../../utils/timeWIB.js";
@@ -159,7 +160,7 @@ export const getOutletItemHistory = async (req, res) => {
                     n.received_by, n.notes, n.photo_url, t.transfer_no,
                     DATE_FORMAT(COALESCE(n.received_at, n.cancelled_at, n.created_at), '${FMT}') AS at
              FROM tr_outlet_incoming n
-             LEFT JOIN tr_wh_transfer t ON n.source = 'transfer' AND t.id = n.source_id
+             LEFT JOIN ${mainTable("tr_wh_transfer")} t ON n.source = 'transfer' AND t.id = n.source_id
              WHERE n.outlet_id = ? AND n.item_id = ?
              ORDER BY n.id DESC LIMIT 100`,
             [outletId, itemId]

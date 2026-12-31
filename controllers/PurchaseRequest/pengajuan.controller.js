@@ -76,6 +76,7 @@ import { fileURLToPath } from "url";
 import { pool } from "../../db/pool.js";
 
 import { mstOutlet } from "../../utils/outletSource.js";
+import { ensurePaidQty, parsePaidQty, paidQtyLabel, approvedQty } from "./utils/paidQty.js";
 import { listAllVendors, getVendor, normalizeVendorSource } from "./utils/vendorSources.js";
 import { parsePrItemsInput, syncPrItems, getPrItems, formatPrItemsLabel, getClassificationItemOptions,
     getPurchaseItemOptions, parseGaItemsInput, syncGaItems, getGaItems } from "../Warehouse/utils/prItems.js";
@@ -613,13 +614,13 @@ export const getOutletQty = async (req, res) => {
     }
 };
 
-// Qty per outlet harus dijumlahkan = qty pengajuan (ga_qty jika ada, kalau tidak qty awal).
+// Qty per outlet harus dijumlahkan = qty dibeli (kalau tidak ada: ga_qty, lalu qty awal).
 // Hanya berlaku bila >1 outlet dan qty pengajuan > 1. Qty disimpan di baris klasifikasi
 // pertama tiap outlet agar tidak terhitung dobel.
-const applyOutletQty = async (prId, targets, rows, rawQty) => {
+const applyOutletQty = async (prId, targets, rows, rawQty, paidQty = null) => {
     if (targets.length <= 1 || !rows.length) return { rows, error: null };
     const [pr] = await safeQuery(`SELECT qty, ga_qty FROM tr_purchase_request WHERE pr_id = ?`, [prId]);
-    const prQty = Number(pr?.ga_qty) || Number(pr?.qty) || 0;
+    const prQty = Number(paidQty) || approvedQty(pr);
     if (!(prQty > 1)) return { rows, error: null };
 
     let list = rawQty;
@@ -637,7 +638,7 @@ const applyOutletQty = async (prId, targets, rows, rawQty) => {
     };
     const total = r2(targets.reduce((s, t) => s + qtyOf(t), 0));
     if (total !== r2(prQty)) {
-        return { rows: [], error: `Total qty outlet harus sama dengan jumlah pengajuan (${prQty})` };
+        return { rows: [], error: `Total qty outlet harus sama dengan ${paidQty ? "qty dibeli" : "jumlah pengajuan"} (${prQty})` };
     }
 
     const seen = new Set();
@@ -650,14 +651,14 @@ const applyOutletQty = async (prId, targets, rows, rawQty) => {
     return { rows: out, error: null };
 };
 
-const resolvePaymentAllocations = async (prId, classIds, classRows, nominalBayar, body) => {
+const resolvePaymentAllocations = async (prId, classIds, classRows, nominalBayar, body, paidQty = null) => {
     const scope = await getScopesOfPr(prId);
     const targets = scopePayTargets(scope);
     const parsed = parseAllocations(
         body.allocations, classIds, targets, nominalBayar, body.classification_splits
     );
     if (parsed.error) return parsed;
-    const withQty = await applyOutletQty(prId, targets, parsed.rows, body.allocation_qty);
+    const withQty = await applyOutletQty(prId, targets, parsed.rows, body.allocation_qty, paidQty);
     if (withQty.error) return withQty;
     parsed.rows = withQty.rows;
     const classificationSplits = parsed.rows.length
@@ -3398,6 +3399,13 @@ export const processPayment = async (req, res) => {
             return res.status(400).json({ message: "Pengajuan belum siap untuk pembayaran" });
         }
 
+        // Qty yang benar-benar dibeli (bisa beda dari pengajuan / persetujuan GA)
+        await ensurePaidQty();
+        const bought = parsePaidQty(req.body.paid_qty, pr, approvedQty(pr) || null);
+        if (bought.error) return res.status(400).json({ message: bought.error });
+        const paidQty = bought.qty;
+        const paidQtyNote = paidQty == null ? "" : ` | ${paidQtyLabel(paidQty, pr)}`;
+
         // Multi-klasifikasi: terima classification_ids[], fallback classification_id (legacy)
         const requestedClassIds = parseClassificationIds(
             req.body.classification_ids ?? req.body.classification_id
@@ -3435,7 +3443,7 @@ export const processPayment = async (req, res) => {
         const adminFeeRaw    = req.body.admin_fee ? Number(req.body.admin_fee) : null;
         const adminFee       = adminFeeRaw || null;
 
-        const alloc = await resolvePaymentAllocations(id, classificationIds, classRows, nominalBayar, req.body);
+        const alloc = await resolvePaymentAllocations(id, classificationIds, classRows, nominalBayar, req.body, paidQty);
         if (alloc.error) return res.status(400).json({ message: alloc.error });
         const classificationSplits = alloc.classificationSplits;
         const classificationName = alloc.classificationName;
@@ -3525,6 +3533,7 @@ export const processPayment = async (req, res) => {
         await safeQuery(
             `UPDATE tr_purchase_request SET
                 status = 6,
+                paid_qty = ?,
                 classification_id = ?,
                 payment_method = ?,
                 termin_value = ?, termin_unit = ?, jatuh_tempo = ?,
@@ -3535,7 +3544,7 @@ export const processPayment = async (req, res) => {
                 payment_note = ?,
                 updated_at = NOW()
              WHERE pr_id = ?`,
-            [classificationId, paymentMethod, terminValue, terminUnit, jatuhTempo, nominalBayar, adminFee, employeeId, ...paidAtParam, proofPath, paymentNote, id]
+            [paidQty, classificationId, paymentMethod, terminValue, terminUnit, jatuhTempo, nominalBayar, adminFee, employeeId, ...paidAtParam, proofPath, paymentNote, id]
         );
 
         await syncClassifications(id, classificationIds, classificationSplits);
@@ -3569,7 +3578,7 @@ export const processPayment = async (req, res) => {
         const adminFeeLabel = adminFee
             ? ` | Biaya Admin: Rp ${new Intl.NumberFormat("id-ID").format(adminFee)}`
             : "";
-        const noteText = `${paymentMethod === "kredit" ? "PR diterbitkan (Kredit)" : "Pembayaran dilakukan"} | Metode: ${paymentMethod} | Klasifikasi: ${classificationName}${itemsLabel}${terminLabel}${nominalLabel}${adminFeeLabel}${paymentNote ? ` | ${paymentNote}` : ""}`;
+        const noteText = `${paymentMethod === "kredit" ? "PR diterbitkan (Kredit)" : "Pembayaran dilakukan"} | Metode: ${paymentMethod} | Klasifikasi: ${classificationName}${paidQtyNote}${itemsLabel}${terminLabel}${nominalLabel}${adminFeeLabel}${paymentNote ? ` | ${paymentNote}` : ""}`;
         await writeLog(id, "paid", employeeId, me.full_name, noteText);
 
         const successMsg = paymentMethod === "kredit"
@@ -3700,6 +3709,13 @@ export const updatePaymentInfo = async (req, res) => {
             return res.status(400).json({ message: "Pengajuan belum dibayar" });
         }
 
+        // Qty dibeli — tidak dikirim (klien lama) = tidak diubah
+        await ensurePaidQty();
+        const oldPaidQty = pr.paid_qty == null ? null : Number(pr.paid_qty);
+        const bought = parsePaidQty(req.body.paid_qty, pr, oldPaidQty);
+        if (bought.error) return res.status(400).json({ message: bought.error });
+        const paidQty = bought.qty;
+
         const requestedClassIds = parseClassificationIds(
             req.body.classification_ids ?? req.body.classification_id
         );
@@ -3721,7 +3737,7 @@ export const updatePaymentInfo = async (req, res) => {
         const adminFeeRaw    = req.body.admin_fee ? Number(req.body.admin_fee) : null;
         const adminFee       = adminFeeRaw || null;
 
-        const alloc = await resolvePaymentAllocations(id, classificationIds, classRows, nominalBayar, req.body);
+        const alloc = await resolvePaymentAllocations(id, classificationIds, classRows, nominalBayar, req.body, paidQty);
         if (alloc.error) return res.status(400).json({ message: alloc.error });
         const classificationSplits = alloc.classificationSplits;
         const classificationName = alloc.classificationName;
@@ -3753,13 +3769,14 @@ export const updatePaymentInfo = async (req, res) => {
 
         await safeQuery(
             `UPDATE tr_purchase_request SET
+                paid_qty = ?,
                 classification_id = ?,
                 payment_method = ?,
                 nominal_bayar = ?,
                 admin_fee = ?,
                 updated_at = NOW()
              WHERE pr_id = ?`,
-            [classificationId, paymentMethod, nominalBayar, adminFee, id]
+            [paidQty, classificationId, paymentMethod, nominalBayar, adminFee, id]
         );
 
         await syncClassifications(id, classificationIds, classificationSplits);
@@ -3800,6 +3817,8 @@ export const updatePaymentInfo = async (req, res) => {
             `Metode: ${oldMethod} -> ${newMethod} | ` +
             `Klasifikasi: ${oldClassificationName} -> ${classificationName} | ` +
             `Admin Fee: ${oldAdmin} -> ${newAdmin}` +
+            (paidQty != null && paidQty !== (oldPaidQty ?? approvedQty(pr))
+                ? ` | Qty dibeli: ${oldPaidQty ?? approvedQty(pr)} -> ${paidQty}` : "") +
             (itemSync && !itemSync.locked ? ` | Item: ${formatPrItemsLabel(prItems.rows) || "—"}` : "");
         await writeLog(id, "update_payment", employeeId, me.full_name, logMsg);
 

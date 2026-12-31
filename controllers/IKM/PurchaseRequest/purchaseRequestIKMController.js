@@ -24,6 +24,7 @@
 import fs from "fs";
 import path from "path";
 import { ikmPool } from "../../../db/pool.js";
+import { ensurePaidQty, addPaidQtyColumn, parsePaidQty, paidQtyLabel, approvedQty } from "../../PurchaseRequest/utils/paidQty.js";
 
 const W = () => `\`${process.env.DB_NAME}\``;            // database waschen (lintas database)
 const IKM_COMPANY_ID = 2;
@@ -154,6 +155,8 @@ const ensureSchema = () => {
             const rm = await q(`SELECT COUNT(*) n FROM information_schema.COLUMNS
                                  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'tr_purchase_request' AND COLUMN_NAME = 'receive_method'`);
             if (!Number(rm[0].n)) await q(`ALTER TABLE tr_purchase_request ADD COLUMN receive_method VARCHAR(10) NULL AFTER atas_nama`);
+            // Qty yang benar-benar dibeli (diisi Finance saat bayar)
+            await addPaidQtyColumn(q);
         })().catch((err) => { schemaReady = null; throw err; });
     }
     return schemaReady;
@@ -308,7 +311,7 @@ const IKM_LIST_SQL = () => `
     SELECT 'ikm' AS source, pr.pr_id, pr.pr_code, pr.type, pr.status, pr.employee_id, pr.employee_name, pr.department_name,
            we.department_id,
            COALESCE(pr.position_id, we.position_id) AS position_id,
-           COALESCE(pp.position_name, pr.position_name, wp.position_name) AS position_name, pr.ga_qty, pr.merk, pr.ga_merk,
+           COALESCE(pp.position_name, pr.position_name, wp.position_name) AS position_name, pr.ga_qty, pr.paid_qty, pr.merk, pr.ga_merk,
            pr.jatuh_tempo, pr.termin_value, pr.termin_unit, pr.admin_fee, pr.vendor, pr.link_title,
            (SELECT GROUP_CONCAT(ph2.hospital_id) FROM tr_purchase_request_hospital ph2 WHERE ph2.pr_id = pr.pr_id) AS hospital_ids,
            pr.tanggal_pengajuan, pr.nama_barang, pr.qty, u.name AS satuan, pr.estimasi_harga,
@@ -327,7 +330,7 @@ const IKM_LIST_SQL = () => `
 const ALORA_LIST_SQL = () => `
     SELECT 'alora' AS source, a.pr_id, a.pr_code, a.type, a.status, a.employee_id, e.full_name AS employee_name, d.department_name,
            a.department_id,
-           e.position_id, wp.position_name, a.ga_qty, a.merk, a.ga_merk,
+           e.position_id, wp.position_name, a.ga_qty, a.paid_qty, a.merk, a.ga_merk,
            a.jatuh_tempo, a.termin_value, a.termin_unit, a.admin_fee, a.vendor, NULL AS hospital_ids,
            a.classification_id AS legacy_classification_id,
            a.tanggal_pengajuan, a.nama_barang, a.qty, s.satuan_name AS satuan, a.estimasi_harga,
@@ -346,6 +349,7 @@ const ALORA_LIST_SQL = () => `
 
 let aloraSatuanOk = null;
 const aloraListSql = async () => {
+    await ensurePaidQty();
     // Nama tabel satuan Alora dicek sekali (hindari error bila skema berbeda)
     if (aloraSatuanOk === null) {
         const t = await q(`SELECT COUNT(*) n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'mst_satuan' AND COLUMN_NAME = 'satuan_name'`, [process.env.DB_NAME]);
@@ -475,7 +479,7 @@ const NONE_KEY = "none";
 const prAmount = (r) => {
     if (Number(r.nominal_bayar) > 0) return Number(r.nominal_bayar);
     if (r.source === "alora") return Number(r.estimasi_harga) || 0;
-    return (Number(r.estimasi_harga) || 0) * (r.type === "reimburse" ? 1 : Number(r.ga_qty ?? r.qty ?? 1));
+    return (Number(r.estimasi_harga) || 0) * (r.type === "reimburse" ? 1 : Number(r.paid_qty ?? r.ga_qty ?? r.qty ?? 1));
 };
 
 /** Baris dalam scope (posisi/rumah sakit/tanggal) — tanpa filter status/tipe/cari/klasifikasi. */
@@ -689,7 +693,7 @@ export const exportByClassification = async (req, res) => {
             .map((r) => ({
                 source: r.source, pr_code: r.pr_code, type: r.type, status_label: r.status_label,
                 tanggal_pengajuan: ymd(r.tanggal_pengajuan), pengaju_name: r.employee_name, position_name: r.position_name,
-                rumah_sakit: r.rumah_sakit, nama_barang: r.nama_barang, qty: r.ga_qty ?? r.qty, satuan: r.satuan,
+                rumah_sakit: r.rumah_sakit, nama_barang: r.nama_barang, qty: r.paid_qty ?? r.ga_qty ?? r.qty, satuan: r.satuan,
                 classification_name: (names.get(`${r.source}:${r.pr_id}`) || []).join(", "),
                 pr_nominal: Math.round(r.pr_nominal), paid_total: Math.round(Number(r.paid_total) || 0),
                 payment_method: r.payment_method,
@@ -1109,6 +1113,11 @@ export const editPayment = async (req, res) => {
         const { pr, pays } = ctx;
         const paid = pays.reduce((t, p) => t + Number(p.nominal_bayar), 0);
 
+        // Qty dibeli — tidak dikirim (klien lama) = tidak diubah
+        const oldQty = pr.paid_qty == null ? null : Number(pr.paid_qty);
+        const bought = parsePaidQty(req.body.paid_qty, pr, oldQty);
+        if (bought.error) return res.status(400).json({ message: bought.error });
+
         // Nominal hanya bisa diubah bila pembayaran satu kali (nilai pembayaran ikut disesuaikan)
         let target = Number(pr.nominal_bayar || 0);
         const reqNominal = num(req.body.nominal_bayar);
@@ -1138,13 +1147,14 @@ export const editPayment = async (req, res) => {
             await q(`INSERT INTO tr_purchase_request_classification (pr_id, classification_id, nominal) VALUES (?,?,?)`,
                 [pr.pr_id, c.id, classes.length === 1 ? target : c.nominal]);
         }
-        await q(`UPDATE tr_purchase_request SET nominal_bayar=?, admin_fee=? WHERE pr_id=?`, [target, adminFee, pr.pr_id]);
+        await q(`UPDATE tr_purchase_request SET paid_qty=?, nominal_bayar=?, admin_fee=? WHERE pr_id=?`, [bought.qty, target, adminFee, pr.pr_id]);
         if (pays.length === 1 && Math.abs(target - paid) > 0.5) {
             await q(`UPDATE tr_purchase_request_payment SET nominal_bayar=? WHERE payment_id=?`, [target, pays[0].payment_id]);
         }
 
         const note = [
             diff("Nominal", Number(pr.nominal_bayar || 0), target, fmtRp),
+            bought.qty == null ? null : diff("Qty dibeli", oldQty ?? approvedQty(pr), bought.qty),
             diff("Biaya admin", pr.admin_fee == null ? null : Number(pr.admin_fee), adminFee, fmtRp),
             diff("Klasifikasi", clsText(oldCls.map((c) => ({ name: c.classification_name, nominal: c.nominal }))),
                 clsText(classes.map((c) => ({ name: nameOf(c.id), nominal: classes.length === 1 ? target : c.nominal })))),
@@ -1255,7 +1265,12 @@ export const payPR = async (req, res) => {
 
         let target = Number(pr.nominal_bayar || 0);
         let method = pr.payment_method;
+        let qtyNote = "";
         if (isFirst) {
+            // Qty yang benar-benar dibeli (bisa beda dari pengajuan / persetujuan GA)
+            const bought = parsePaidQty(req.body.paid_qty, pr, approvedQty(pr) || null);
+            if (bought.error) return res.status(400).json({ message: bought.error });
+            if (bought.qty != null) qtyNote = ` · ${paidQtyLabel(bought.qty, pr)}`;
             method = pr.type === "reimburse" ? "cash" : (req.body.payment_method === "kredit" ? "kredit" : "cash");
             target = num(req.body.nominal_bayar) || amount;
             if (method === "cash" && Math.abs(amount - target) > 0.5) return res.status(400).json({ message: "Pembayaran cash harus lunas sekali bayar" });
@@ -1269,8 +1284,8 @@ export const payPR = async (req, res) => {
                 await q(`INSERT INTO tr_purchase_request_classification (pr_id, classification_id, nominal) VALUES (?,?,?)`,
                     [pr.pr_id, c.id, classes.length === 1 ? target : c.nominal]);
             }
-            await q(`UPDATE tr_purchase_request SET payment_method=?, nominal_bayar=?, admin_fee=?, termin_value=?, termin_unit=?, jatuh_tempo=?, payment_note=? WHERE pr_id=?`,
-                [method, target, num(req.body.admin_fee) || null,
+            await q(`UPDATE tr_purchase_request SET paid_qty=?, payment_method=?, nominal_bayar=?, admin_fee=?, termin_value=?, termin_unit=?, jatuh_tempo=?, payment_note=? WHERE pr_id=?`,
+                [bought.qty, method, target, num(req.body.admin_fee) || null,
                     method === "kredit" ? Number(req.body.termin_value) || null : null,
                     method === "kredit" ? clean(req.body.termin_unit) : null,
                     method === "kredit" && /^\d{4}-\d{2}-\d{2}$/.test(String(req.body.jatuh_tempo || "")) ? req.body.jatuh_tempo : null,
@@ -1288,7 +1303,7 @@ export const payPR = async (req, res) => {
         await q(`UPDATE tr_purchase_request SET status=?, completed_at=IF(?=7, NOW(), completed_at), completed_by=IF(?=7, ?, completed_by) WHERE pr_id=?`,
             [newStatus, newStatus, newStatus, me.employee_id, pr.pr_id]);
         await writeLog(pr.pr_id, lunas ? "DIBAYAR_LUNAS" : "DIBAYAR_SEBAGIAN", me,
-            `Rp${amount.toLocaleString("id-ID")} (${method}${lunas ? "" : `, sisa Rp${(target - paid - amount).toLocaleString("id-ID")}`})`);
+            `Rp${amount.toLocaleString("id-ID")} (${method}${lunas ? "" : `, sisa Rp${(target - paid - amount).toLocaleString("id-ID")}`})${qtyNote}`);
         res.json({ message: lunas ? (newStatus === 7 ? "Pembayaran lunas, pengajuan selesai" : "Pembayaran lunas") : "Pembayaran sebagian tercatat" });
     } catch (err) {
         console.error("[pengajuan-ikm pay]", err);

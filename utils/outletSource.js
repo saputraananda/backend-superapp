@@ -16,6 +16,11 @@ export function mstOutlet() {
   return `\`${myWaschenDbName().replace(/`/g, "")}\`.mst_outlet`;
 }
 
+/** Tabel DB utama lengkap dengan database, untuk query yang berjalan di koneksi My Waschen. */
+export function mainTable(name) {
+  return `\`${String(process.env.DB_NAME || "waschen").replace(/`/g, "")}\`.${name}`;
+}
+
 /**
  * Cek saat start: koneksi DB utama harus bisa membaca myWaschen.mst_outlet.
  * Gagal → log error jelas (menu Pengajuan, Aset, Dokumen, Operational, Academy butuh ini).
