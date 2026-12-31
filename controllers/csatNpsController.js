@@ -1,5 +1,5 @@
 // src/controllers/csatNpsController.js
-import { safeQuery, safeMyWaschenQuery } from "../db/pool.js";
+import { safeQuery, safeMyWaschenQuery, safeCleanoxQuery } from "../db/pool.js";
 
 // ─── Helper: table name by brand ─────────────────────────────────────────────
 function getTable(brand) {
@@ -558,5 +558,79 @@ export const deleteResponse = async (req, res) => {
   } catch (err) {
     console.error("deleteResponse:", err);
     res.status(500).json({ message: err.message });
+  }
+};
+
+// ─── GET /export/cleanox — data mentah untuk Excel CSAT per periode ──────────
+const CSAT_CLEANOX_COLUMNS = `no_nota, nama, layanan, csat_score, csat_label, nps_score, nps_category,
+  feedback_tags, feedback_text, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i') AS created_at`;
+
+const NOTA_COLUMNS = `id, transaction_no, DATE_FORMAT(created_at, '%Y-%m-%d') AS tanggal_nota,
+  DATE_FORMAT(service_date, '%Y-%m-%d %H:%i') AS jadwal_servis, status, customer_name, customer_phone,
+  customer_address, service_mode, subtotal_amount, discount_amount, transport_fee, final_amount,
+  paid_amount, payment_status, notes`;
+
+/** Query `IN (?)` dilewati bila daftarnya kosong. */
+async function selectIn(query, sql, values) {
+  if (values.length === 0) return [];
+  const [rows] = await query(sql, [values]);
+  return rows;
+}
+
+export const exportCsatCleanox = async (req, res) => {
+  try {
+    const { dateFrom, dateTo } = req.query;
+    const isDate = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value || "");
+    if (!isDate(dateFrom) || !isDate(dateTo)) {
+      return res.status(400).json({ message: "Format tanggal tidak valid" });
+    }
+    const range = [dateFrom, `${dateTo} 23:59:59`];
+    const table = getTable("cleanox");
+
+    const [responses] = await safeQuery(
+      `SELECT ${CSAT_CLEANOX_COLUMNS} FROM ${table} WHERE created_at BETWEEN ? AND ? ORDER BY ${table}.created_at`,
+      range
+    );
+    const [notas] = await safeCleanoxQuery(
+      `SELECT ${NOTA_COLUMNS} FROM tr_transactions WHERE created_at BETWEEN ? AND ? ORDER BY tr_transactions.created_at`,
+      range
+    );
+
+    const notaNumbers = notas.map((nota) => nota.transaction_no);
+    const periodNumbers = new Set(notaNumbers);
+    const respondedOutside = [...new Set(
+      responses.map((row) => String(row.no_nota || "").trim()).filter((no) => no && !periodNumbers.has(no))
+    )];
+    const outsideNotas = await selectIn(
+      safeCleanoxQuery,
+      `SELECT ${NOTA_COLUMNS} FROM tr_transactions WHERE transaction_no IN (?)`,
+      respondedOutside
+    );
+    const notaResponses = await selectIn(
+      safeQuery,
+      `SELECT ${CSAT_CLEANOX_COLUMNS} FROM ${table} WHERE TRIM(no_nota) IN (?) ORDER BY id`,
+      notaNumbers
+    );
+
+    const notaIds = [...notas, ...outsideNotas].map((nota) => nota.id);
+    const items = await selectIn(
+      safeCleanoxQuery,
+      `SELECT i.transaction_id, s.name AS service_name, i.qty, i.final_price_snapshot, i.line_total
+       FROM tr_transaction_items i
+       INNER JOIN mst_services s ON s.id = i.service_id
+       WHERE i.transaction_id IN (?)
+       ORDER BY i.transaction_id, i.id`,
+      notaIds
+    );
+    const workers = await selectIn(
+      safeCleanoxQuery,
+      `SELECT transaction_id, employee_name FROM tr_worker_assignments WHERE transaction_id IN (?) ORDER BY id`,
+      notaIds
+    );
+
+    res.json({ data: { responses, notas, outsideNotas, notaResponses, items, workers } });
+  } catch (err) {
+    console.error("exportCsatCleanox:", err);
+    res.status(500).json({ message: "Gagal mengambil data export CSAT" });
   }
 };
