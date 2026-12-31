@@ -5,6 +5,7 @@ import { safeAloraMobileQuery, safeQuery } from "../../db/pool.js";
 import { ALORA_MOBILE_ATT_DIR, ALORA_MOBILE_BASE } from "../../middleware/upload.js";
 import { getAloraMobileApiBaseUrl, proxyAloraMobileFile } from "./utils/aloraMobileApiAssets.js";
 import { resolveFinalStatus } from "./utils/attendanceStatusResolver.js";
+import { getLateRuleForDate } from "./utils/workScheduleRules.js";
 import {
 	getOvertimeUsableBalance,
 	getReplaceOffUsableBalance,
@@ -17,7 +18,7 @@ import {
 	ALORA_HRD_POSITION_IDS,
 } from "./utils/aloraEmployeeAccess.js";
 
-// Telat >= 60 menit (dari 08:00) setara jam masuk 09:00 ke atas; di bawah itu tidak bisa dipotong lembur/RO.
+// Telat >= 60 menit (dari jam masuk) setara 1 jam setelah jam masuk; di bawah itu tidak bisa dipotong lembur/RO.
 const LATE_COMPENSATE_MIN_MINUTES = 60;
 const LATE_COMPENSATE_TOO_EARLY_MESSAGE = "Keterlambatan sebelum pukul 09:00 tidak bisa dipotong lembur atau RO";
 
@@ -737,6 +738,8 @@ export const getAttendanceReport = async (req, res) => {
 					clock_out_outside_note,
 					late_category,
 					late_reason,
+					late_note,
+					late_note_at,
 					late_minutes,
 					late_status,
 					clock_in_inside_radius,
@@ -941,6 +944,8 @@ export const getAttendanceReport = async (req, res) => {
 								? "Terlambat"
 								: null,
 				late_reason: row.late_reason || null,
+				late_note: row.late_note || null,
+				late_note_at: row.late_note_at || null,
 				late_minutes: row.late_minutes != null ? Number(row.late_minutes) : null,
 				late_status: row.late_status || null,
 				is_late_waived: Boolean(row.is_late_waived),
@@ -1378,14 +1383,15 @@ export const createManualAttendance = async (req, res) => {
 			}
 		}
 
-		// Hitung status keterlambatan (batas toleransi 08:30:59, durasi dihitung dari jam masuk 08:00:00)
-		const startStr = `${workDate} 08:00:00`;
-		const thresholdStr = `${workDate} 08:30:59`;
-		const isUnder830 = clockInTime <= thresholdStr;
+		// Hitung status keterlambatan (batas toleransi dan jam masuk mengikuti jadwal pada tanggal tsb)
+		const lateRule = getLateRuleForDate(workDate);
+		const startStr = `${workDate} ${lateRule.start}`;
+		const thresholdStr = `${workDate} ${lateRule.threshold}`;
+		const isWithinTolerance = clockInTime <= thresholdStr;
 		let lateMinutes = null;
 		let lateCategory = null;
 		let lateStatus = null;
-		if (!isUnder830) {
+		if (!isWithinTolerance) {
 			const diffMs = new Date(clockInTime) - new Date(startStr);
 			lateMinutes = Math.max(1, Math.floor(diffMs / 60000));
 			lateCategory = "unexpected";
@@ -1452,7 +1458,7 @@ export const createManualAttendance = async (req, res) => {
 /**
  * PUT /alora/attendance/:id/manual
  * Update jam masuk / keluar absensi oleh HR.
- * Jika jam masuk <= 08:30, status keterlambatan otomatis di-reset menjadi Hadir (tidak terlambat).
+ * Jika jam masuk <= batas toleransi jadwal tanggal tsb, status keterlambatan otomatis di-reset menjadi Hadir (tidak terlambat).
  */
 export const updateManualAttendance = async (req, res) => {
 	try {
@@ -1490,17 +1496,18 @@ export const updateManualAttendance = async (req, res) => {
 			if (diffSec > 0) durationHours = Number((diffSec / 3600).toFixed(2));
 		}
 
-		// Kalkulasi keterlambatan berdasarkan batas toleransi 08:30:59, durasi dihitung dari jam masuk 08:00:00
-		const startStr = `${workDate} 08:00:00`;
-		const thresholdStr = `${workDate} 08:30:59`;
-		const isUnder830 = clockInTime <= thresholdStr;
+		// Kalkulasi keterlambatan berdasarkan batas toleransi dan jam masuk pada jadwal tanggal tsb
+		const lateRule = getLateRuleForDate(workDate);
+		const startStr = `${workDate} ${lateRule.start}`;
+		const thresholdStr = `${workDate} ${lateRule.threshold}`;
+		const isWithinTolerance = clockInTime <= thresholdStr;
 
 		let lateCategoryUpdate = null;
 		let lateReasonUpdate = null;
 		let lateMinutesUpdate = null;
 		let lateStatusUpdate = null;
 
-		if (!isUnder830) {
+		if (!isWithinTolerance) {
 			const diffMs = new Date(clockInTime) - new Date(startStr);
 			lateMinutesUpdate = Math.max(1, Math.floor(diffMs / 60000));
 			lateCategoryUpdate = record.late_category || "unexpected";

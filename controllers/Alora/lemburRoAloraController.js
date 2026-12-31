@@ -15,6 +15,18 @@ function toISODateString(value) {
 	return /^\d{4}-\d{2}-\d{2}$/.test(value || "") ? value : null;
 }
 
+// Jam disetujui approver: tidak boleh > jam diajukan; kosong atau sama = tidak berubah.
+function resolveApprovedHours(requestedHours, input) {
+	if (input === undefined || input === null || input === "") return { changed: false };
+	const n = Number(input);
+	if (!Number.isFinite(n) || n <= 0) return { error: "Jam disetujui harus lebih dari 0" };
+	const hours = Math.round(n * 100) / 100;
+	const requested = Number(requestedHours) || 0;
+	if (hours > requested) return { error: "Jam disetujui tidak boleh melebihi jam yang diajukan" };
+	if (hours === requested) return { changed: false };
+	return { changed: true, hours };
+}
+
 function toPositiveInt(value) {
 	const n = Number(value);
 	if (!Number.isInteger(n) || n <= 0) return null;
@@ -229,6 +241,7 @@ export const getLemburRoList = async (req, res) => {
 					l.start_at,
 					l.end_at,
 					l.duration_hours,
+					l.requested_hours,
 					l.description,
 					l.todo_items,
 					l.compensation_type,
@@ -282,6 +295,7 @@ export const getLemburRoList = async (req, res) => {
 				start_time: formatTimeFromDate(row.start_at),
 				end_time: formatTimeFromDate(row.end_at),
 				duration_hours: row.duration_hours != null ? Number(row.duration_hours) : null,
+				requested_hours: row.requested_hours != null ? Number(row.requested_hours) : null,
 				todo_items: todoItems,
 				employee_name: empInfo.employee_name || `ID ${row.employee_id}`,
 				jabatan: empInfo.jabatan || "-",
@@ -335,8 +349,12 @@ export const approveSupervisor = async (req, res) => {
 			return res.status(403).json({ message: "Anda hanya dapat menyetujui pengajuan dari departemen Anda sendiri" });
 		}
 
+		const approved = resolveApprovedHours(item.duration_hours, req.body?.approved_hours);
+		if (approved.error) return res.status(422).json({ message: approved.error });
+
 		await safeAloraMobileQuery(
 			`UPDATE tr_worker_lembur_ro SET
+				${approved.changed ? "requested_hours = COALESCE(requested_hours, duration_hours), duration_hours = ?," : ""}
 				status = 'disetujui',
 				supervisor_id = ?,
 				supervisor_approved_at = NOW(),
@@ -346,7 +364,7 @@ export const approveSupervisor = async (req, res) => {
 				approved_at = NOW(),
 				updated_at = NOW()
 			 WHERE id = ?`,
-			[currentEmpId, currentEmpId, currentEmp.full_name || null, id]
+			[...(approved.changed ? [approved.hours] : []), currentEmpId, currentEmpId, currentEmp.full_name || null, id]
 		);
 		await creditOvertimeFromLemburRo(id);
 
@@ -422,8 +440,12 @@ export const approveHRD = async (req, res) => {
 			return res.status(400).json({ message: "Status pengajuan tidak valid untuk persetujuan HRD" });
 		}
 
+		const approved = resolveApprovedHours(item.duration_hours, req.body?.approved_hours);
+		if (approved.error) return res.status(422).json({ message: approved.error });
+
 		await safeAloraMobileQuery(
 			`UPDATE tr_worker_lembur_ro SET
+				${approved.changed ? "requested_hours = COALESCE(requested_hours, duration_hours), duration_hours = ?," : ""}
 				status = 'disetujui',
 				hrd_id = ?,
 				hrd_approved_at = NOW(),
@@ -434,7 +456,7 @@ export const approveHRD = async (req, res) => {
 				approved_at = NOW(),
 				updated_at = NOW()
 			 WHERE id = ?`,
-			[currentEmpId, currentEmpId, currentEmp.full_name || null, id]
+			[...(approved.changed ? [approved.hours] : []), currentEmpId, currentEmpId, currentEmp.full_name || null, id]
 		);
 		await creditOvertimeFromLemburRo(id);
 

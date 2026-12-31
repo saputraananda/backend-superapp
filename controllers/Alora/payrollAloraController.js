@@ -1,4 +1,5 @@
 import { safeAloraMobileQuery, safeQuery } from "../../db/pool.js";
+import { isWeeklyOffWeekday, getLateRuleForDate } from "./utils/workScheduleRules.js";
 import {
 	ALORA_COMPANY_CONDITION,
 	ALORA_ACTIVE_EMPLOYEE_CONDITION,
@@ -68,10 +69,8 @@ export const getPayrollRekap = async (req, res) => {
 		const allDates = getDaysInRange(startDate, endDate);
 		const workingDatesSet = new Set();
 		allDates.forEach((dStr) => {
-			const dow = new Date(`${dStr}T12:00:00+07:00`).getDay();
-			// Day 0 is Sunday. Saturdays (Day 6) is a working day (half-day 5h in Alora).
-			// If not Sunday and not in holidaySet, consider working day.
-			if (dow !== 0 && !holidaySet.has(dStr)) {
+			// Hari kerja = bukan libur mingguan (Minggu; Senin mulai 2027-01-01) dan bukan libur nasional.
+			if (!isWeeklyOffWeekday(dStr) && !holidaySet.has(dStr)) {
 				workingDatesSet.add(dStr);
 			}
 		});
@@ -288,15 +287,15 @@ export const getPayrollRekap = async (req, res) => {
 					const m = clockInTime.getMinutes();
 					const s = clockInTime.getSeconds();
 					const totalSeconds = h * 3600 + m * 60 + s;
-					const limitToleranceSec = 8 * 3600 + 30 * 60 + 59; // 08:30:59
-					const limit9Sec = 9 * 3600; // 09:00:00
+					// Batas toleransi dan pemisah Konsumsi/Pot per Jam mengikuti jadwal pada tanggal tsb.
+					const { thresholdSec: limitToleranceSec, splitSec: lateSplitSec } = getLateRuleForDate(dStr);
 
 					if (totalSeconds > limitToleranceSec) {
-						if (totalSeconds < limit9Sec) {
-							// Konsumsi (Telat): telat < 09:00
+						if (totalSeconds < lateSplitSec) {
+							// Konsumsi (Telat): telat sebelum pemisah (lama 09:00, baru 10:00)
 							konsumsiTelatCount += 1;
 						} else {
-							// Telat >= 09:00: masuk ke Pot per Jam jika belum dimaafkan / tercover lembur
+							// Telat >= pemisah: masuk ke Pot per Jam jika belum dimaafkan / tercover lembur
 							if (!att.is_late_waived || att.late_compensation_type === "pending_overtime") {
 								const compH = Number(att.late_compensation_hours) || (att.late_minutes ? Math.ceil(Number(att.late_minutes) / 60) : 1);
 								potPerJamHours += compH;
