@@ -243,7 +243,7 @@ export const getLinenTransactionById = async (req, res) => {
     // Fetch Details
     let detailSql = `
       SELECT d.id, d.transaction_id, d.hospital_linen_id, d.room_id, d.qty_kotor, d.qty_bersih, d.notes,
-             d.is_commercial, hl.washing_price_type,
+             d.is_commercial, hl.washing_price_type, hl.grammage,
              hl.hospital_linen_name, hl.ownership_type,
              l.linen_name AS master_linen_name, sz.size_name, cl.color_name, mt.material_name,
              rr.room_name, COALESCE(rr.is_gudang_linen, 0) AS is_gudang_linen

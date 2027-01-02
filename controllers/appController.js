@@ -191,23 +191,26 @@ export const getSalesStats = async (req, res) => {
 
 /**
  * Kartu "Total Customer Baru" Portal — data myWaschen (bukan lagi waschen_smartlink).
- * Aktif = basis tahun lalu (mst_target_customer_waschen) + pelanggan yang terdaftar sejak 26 Jan
- * tahun ini (mst_customer.created_at, tanggal daftar asli hasil migrasi Smartlink) DAN punya nota
- * di periode itu. Pengecualian sama dengan query lama: nama haji/tni/dumm/tes, item haji.
+ * Aktif = basis customer nyata 2025 (mst_target_customer_waschen tahun 2025) + SEMUA pelanggan yang
+ * terdaftar sejak 26 Jan 2026 (mst_customer.created_at, tanggal daftar asli hasil migrasi Smartlink)
+ * DAN punya nota sejak tanggal itu. Hitungan berjalan terus, tidak diulang saat ganti tahun: baris
+ * 2026 dst. di tabel itu adalah TARGET, bukan jumlah customer, jadi tidak boleh dijadikan basis. Pengecualian sama dengan query lama: nama haji/tni/dumm/tes, item haji.
  */
+const CUSTOMER_BASE_YEAR = 2025;
+const CUSTOMER_COUNT_START = "2026-01-26";
+
 export const getCustomerTargets = async (req, res) => {
   try {
-    const now = new Date();
-    const currentYear = now.getFullYear();
-    const obsStart = `${currentYear}-01-26`;
-    const obsEnd = ymd(now);
+    // Tanggal WIB (server prod UTC)
+    const obsEnd = new Date(Date.now() + 7 * 3600 * 1000).toISOString().slice(0, 10);
+    const currentYear = Number(obsEnd.slice(0, 4));
+    const obsStart = CUSTOMER_COUNT_START;
 
     // Target customer dari myWaschen.mst_target_customer_waschen.
     // Tahun berjalan yang belum diisi otomatis mengikuti target tahun sebelumnya.
     const customerTargets = await loadCustomerTargets();
     const targetCustomer = effectiveCustomerTarget(customerTargets, currentYear)?.jumlah ?? 0;
-    // Tahun lalu = nilai tersimpan saja (dipakai sebagai basis customer yang sudah ada)
-    const existingCustomer = customerTargets.find((r) => r.tahun === currentYear - 1)?.jumlah ?? 0;
+    const existingCustomer = customerTargets.find((r) => r.tahun === CUSTOMER_BASE_YEAR)?.jumlah ?? 0;
 
     const [[row]] = await safeMyWaschenQuery(
       `SELECT COUNT(*) AS new_customer_transaksi
